@@ -133,13 +133,13 @@ mod platform {
             vec![
                 StandardItem {
                     label: "显示 HopLine".into(),
-                    activate: Box::new(|tray| tray.show()),
+                    activate: Box::new(|tray: &mut Actions| tray.show()),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "退出".into(),
-                    activate: Box::new(|tray| tray.exit()),
+                    activate: Box::new(|tray: &mut Actions| tray.exit()),
                     ..Default::default()
                 }
                 .into(),
