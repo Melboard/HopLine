@@ -19,6 +19,8 @@ pub struct Settings {
     pub selected: Option<String>,
     pub mode: Mode,
     pub capture: Capture,
+    pub connect_on_open: bool,
+    pub check_updates_on_open: bool,
 }
 
 impl Settings {

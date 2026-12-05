@@ -7,6 +7,8 @@ use std::{collections::HashMap, net::Ipv6Addr};
 use url::{Host, Url};
 use uuid::Uuid;
 
+mod other;
+
 pub const CORE_NODE: &str = "HopLineNode";
 const BATCH_PREFIX: &str = "luibrdg://nodes/v1/";
 pub const MAX_SHARE_BYTES: usize = 512 * 1024;
@@ -18,16 +20,27 @@ pub struct Node {
     pub protocol: String,
     pub endpoint: String,
     pub(crate) outbound: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) standard_uri: Option<String>,
 }
 
 type Query = HashMap<String, String>;
 
 #[derive(Serialize, Deserialize)]
 struct Batch {
-    nodes: Vec<String>,
+    nodes: Vec<SharedNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     requires: Vec<String>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SharedNode {
+    Link(String),
+    Mihomo(serde_json::Map<String, Value>),
+}
+
+const NATIVE_FEATURE: &str = "mihomo-node";
 
 pub fn import(line: &str) -> Result<Vec<Node>> {
     let line = clean(line);
@@ -47,28 +60,55 @@ pub fn import(line: &str) -> Result<Vec<Node>> {
         .decode(&line[BATCH_PREFIX.len()..])
         .context("批量链接的内容损坏")?;
     let batch: Batch = serde_json::from_slice(&payload).context("批量链接的格式不正确")?;
-    ensure!(batch.requires.is_empty(), "此链接需要较新版 HopLine");
+    ensure!(
+        batch
+            .requires
+            .iter()
+            .all(|feature| feature == NATIVE_FEATURE),
+        "此链接需要较新版 HopLine"
+    );
     ensure!(!batch.nodes.is_empty(), "批量链接里没有节点");
     batch
         .nodes
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(index, link)| {
-            parse(link)
-                .map_err(|error| anyhow::anyhow!("批量链接内第 {} 个节点 · {error:#}", index + 1))
+        .map(|(index, entry)| {
+            let result = match entry {
+                SharedNode::Link(link) => parse(&link),
+                SharedNode::Mihomo(config)
+                    if batch
+                        .requires
+                        .iter()
+                        .any(|feature| feature == NATIVE_FEATURE) =>
+                {
+                    other::native_node(config)
+                }
+                SharedNode::Mihomo(_) => bail!("批量链接未声明 Mihomo 节点扩展"),
+            };
+            result.map_err(|error| anyhow::anyhow!("批量链接内第 {} 个节点 · {error:#}", index + 1))
         })
         .collect()
 }
 
 pub fn export_batch(nodes: &[&Node]) -> Result<String> {
     ensure!(!nodes.is_empty(), "请选择要分享的节点");
-    let nodes = nodes
-        .iter()
-        .map(|node| export(node))
-        .collect::<Result<_>>()?;
+    let mut entries = Vec::with_capacity(nodes.len());
+    let mut requires = vec![];
+    for node in nodes {
+        if let Some(link) = standard_uri(node)? {
+            entries.push(SharedNode::Link(link));
+        } else {
+            let mut config = node.outbound.as_object().cloned().context("节点配置无效")?;
+            config.insert("name".into(), json!(node.label));
+            entries.push(SharedNode::Mihomo(config));
+            if requires.is_empty() {
+                requires.push(NATIVE_FEATURE.into());
+            }
+        }
+    }
     let payload = serde_json::to_vec(&Batch {
-        nodes,
-        requires: vec![],
+        nodes: entries,
+        requires,
     })?;
     let link = format!(
         "{BATCH_PREFIX}{}",
@@ -86,10 +126,9 @@ pub fn parse(line: &str) -> Result<Node> {
     ensure!(line.len() <= 16_384, "链接太长");
     let (scheme, suffix) = line.split_once("://").context("缺少协议前缀")?;
     let scheme = scheme.to_ascii_lowercase();
-    ensure!(
-        matches!(scheme.as_str(), "vless" | "hy2" | "hys2" | "hysteria2"),
-        "仅支持 VLESS 和 Hysteria 2 节点链接"
-    );
+    if !matches!(scheme.as_str(), "vless" | "hy2" | "hys2" | "hysteria2") {
+        return other::parse_uri(&scheme, suffix);
+    }
     let hysteria = scheme != "vless";
     let (authority, tail) = suffix.split_at(suffix.find(['?', '#']).unwrap_or(suffix.len()));
     let authority = if authority.contains('@') {
@@ -162,6 +201,7 @@ pub fn parse(line: &str) -> Result<Node> {
         protocol: protocol.into(),
         endpoint,
         outbound,
+        standard_uri: None,
     })
 }
 
@@ -262,6 +302,31 @@ fn normalize_params(q: &mut Query, hysteria: bool) {
 }
 
 pub fn export(node: &Node) -> Result<String> {
+    match standard_uri(node)? {
+        Some(link) => Ok(link),
+        None => export_batch(&[node]),
+    }
+}
+
+fn standard_uri(node: &Node) -> Result<Option<String>> {
+    if let Some(link) = &node.standard_uri {
+        return Ok(Some(link.clone()));
+    }
+    if !matches!(node.outbound["type"].as_str(), Some("vless" | "hysteria2")) {
+        return Ok(None);
+    }
+    let link = vless_or_hysteria_uri(node)?;
+    let parsed = parse(&link)?;
+    // Native nodes may contain fields unavailable in standard URIs.
+    let equivalent = node.outbound.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, value)| parsed.outbound.get(key) == Some(value))
+    });
+    Ok(equivalent.then_some(link))
+}
+
+fn vless_or_hysteria_uri(node: &Node) -> Result<String> {
     let out = &node.outbound;
     let host = out["server"].as_str().context("节点缺少服务器地址")?;
     let host = if host.contains(':') {
@@ -375,6 +440,40 @@ pub fn export(node: &Node) -> Result<String> {
     Ok(format!(
         "{scheme}://{user}@{host}:{ports}{slash}{query}#{label}"
     ))
+}
+
+pub fn import_text(text: &str) -> Result<Vec<Node>> {
+    let text = clean(text);
+    ensure!(
+        !text.is_empty() && text.len() <= MAX_SHARE_BYTES,
+        "请输入节点链接或 Mihomo 节点配置"
+    );
+    let is_uri = |line: &str| {
+        clean(line).split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        })
+    };
+    if text
+        .lines()
+        .find(|line| !clean(line).is_empty())
+        .is_some_and(is_uri)
+    {
+        let mut nodes = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            if !clean(line).is_empty() {
+                nodes.extend(
+                    import(line)
+                        .map_err(|error| anyhow::anyhow!("第 {} 行 · {error:#}", index + 1))?,
+                );
+            }
+        }
+        Ok(nodes)
+    } else {
+        other::native_text(text)
+    }
 }
 
 fn push_param(q: &mut Vec<(&'static str, String)>, key: &'static str, value: &Value) {

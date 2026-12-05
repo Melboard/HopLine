@@ -101,12 +101,11 @@ def package(target, binary, tag):
         exec_dir.mkdir(parents=True, exist_ok=True)
         resources(res)
         shutil.copy2(binary, exec_dir / "HopLine")
-        shutil.copy2(ROOT / "assets" / "HopLine.icns", res)
         info = {
             "CFBundleName": "HopLine", "CFBundleDisplayName": "HopLine",
             "CFBundleExecutable": "HopLine", "CFBundleIdentifier": "com.melboard.hopline",
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
-            "CFBundleVersion": version, "CFBundleIconFile": "HopLine.icns",
+            "CFBundleVersion": version,
             "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
         }
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))

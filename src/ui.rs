@@ -3,30 +3,31 @@ use crate::{
     engine::{Action, Backend, Event},
     links,
     store::{self, Settings},
+    update::{self, Update},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, *};
-use std::{collections::HashSet, fs::File, path::PathBuf, time::Duration};
+use std::{collections::HashSet, fs::File, path::PathBuf, sync::mpsc, thread, time::Duration};
 
-const BG: Color32 = Color32::from_rgb(31, 30, 29);
-const SIDE: Color32 = Color32::from_rgb(24, 23, 22);
-const PANEL: Color32 = Color32::from_rgb(39, 37, 35);
-const LINE: Color32 = Color32::from_rgb(61, 56, 52);
-const TEXT: Color32 = Color32::from_rgb(243, 237, 232);
-const MUTED: Color32 = Color32::from_rgb(177, 164, 155);
-const DIM: Color32 = Color32::from_rgb(146, 132, 123);
-const ACCENT: Color32 = Color32::from_rgb(243, 159, 126);
+const BG: Color32 = Color32::from_rgb(31, 31, 30);
+const SIDE: Color32 = Color32::from_rgb(25, 25, 24);
+const PANEL: Color32 = Color32::from_rgb(42, 42, 41);
+const CONTROL: Color32 = Color32::from_rgb(51, 51, 50);
+const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
+const MUTED: Color32 = Color32::from_rgb(167, 167, 166);
+const ACCENT: Color32 = Color32::from_rgb(217, 119, 87);
 const ACCENT_INK: Color32 = Color32::from_rgb(40, 23, 17);
 const GREEN: Color32 = Color32::from_rgb(125, 210, 167);
 const ERROR: Color32 = Color32::from_rgb(250, 151, 140);
+const RADIUS: u8 = 8;
 
 pub fn run() -> Result<()> {
     let window = ViewportBuilder::default()
-        .with_inner_size([876.0, 580.0])
-        .with_min_inner_size([746.0, 520.0])
+        .with_inner_size([980.0, 650.0])
+        .with_min_inner_size([800.0, 530.0])
         .with_title("HopLine")
         .with_app_id("com.melboard.hopline")
-        .with_icon(icon_data());
+        .with_icon(IconData::default());
     let options = eframe::NativeOptions {
         viewport: window,
         ..Default::default()
@@ -67,6 +68,17 @@ impl eframe::App for WindowApp {
 enum Page {
     Connection,
     Nodes,
+    Settings,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    Current,
+    Available(Update),
+    Downloading,
+    Downloaded(PathBuf),
+    Failed(String),
 }
 
 #[derive(Clone, Copy)]
@@ -88,18 +100,10 @@ impl State {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Offline => "代理已断开",
+            Self::Offline => "未连接",
             Self::Connecting => "正在连接",
             Self::Disconnecting => "正在断开",
-            Self::Online(_) => "代理已开启",
-        }
-    }
-
-    fn color(self) -> Color32 {
-        match self {
-            Self::Offline => DIM,
-            Self::Connecting | Self::Disconnecting => ACCENT,
-            Self::Online(_) => GREEN,
+            Self::Online(_) => "已连接",
         }
     }
 }
@@ -118,6 +122,8 @@ struct App {
     confirming: Option<String>,
     sharing: HashSet<String>,
     copied_at: Option<f64>,
+    update: UpdateState,
+    update_job: Option<mpsc::Receiver<UpdateState>>,
 }
 
 #[derive(Default)]
@@ -133,10 +139,10 @@ impl App {
         let lock =
             store::lock(&dir.join("app.lock")).context("HopLine 已在运行，请返回已打开的窗口")?;
         let settings_path = dir.join("settings.json");
-        let settings = store::read(&settings_path)
+        let settings: Settings = store::read(&settings_path)
             .context("无法读取本地节点与设置")?
             .unwrap_or_default();
-        Ok(Self {
+        let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
             _lock: lock,
             settings_path,
@@ -150,10 +156,23 @@ impl App {
             confirming: None,
             sharing: HashSet::new(),
             copied_at: None,
-        })
+            update: UpdateState::Idle,
+            update_job: None,
+        };
+        if app.settings.connect_on_open {
+            app.connect();
+        }
+        if app.settings.check_updates_on_open {
+            app.check_update(ctx);
+        }
+        Ok(app)
     }
 
     fn show(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
+            self.update = result;
+            self.update_job = None;
+        }
         for event in self.backend.events.try_iter() {
             match event {
                 Event::Online(port) => self.state = State::Online(port),
@@ -170,18 +189,19 @@ impl App {
         }
         SidePanel::left("navigation")
             .resizable(false)
-            .exact_width(174.0)
+            .show_separator_line(false)
+            .exact_width(212.0)
             .frame(
                 Frame::new()
                     .fill(SIDE)
-                    .inner_margin(Margin::symmetric(16, 22)),
+                    .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| self.sidebar(ui));
         CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(Margin::symmetric(30, 23)),
+                    .inner_margin(Margin::symmetric(32, 26)),
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical()
@@ -190,13 +210,14 @@ impl App {
                         match self.page {
                             Page::Connection => self.connection(ui),
                             Page::Nodes => self.nodes(ui),
+                            Page::Settings => self.preferences(ui),
                         }
                         if let Some(error) = &self.error {
                             ui.add_space(13.0);
                             Frame::new()
                                 .fill(Color32::from_rgb(59, 36, 32))
                                 .inner_margin(12)
-                                .corner_radius(8)
+                                .corner_radius(RADIUS)
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(error).color(ERROR));
                                 });
@@ -208,72 +229,71 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(31.0, 31.0), Sense::hover());
-            paint_logo(ui.painter(), rect);
-            ui.add_space(4.0);
-            ui.label(RichText::new("HopLine").monospace().size(17.0).strong());
-        });
-        ui.add_space(34.0);
-        for (page, label) in [(Page::Connection, "连接"), (Page::Nodes, "节点")] {
+        for (page, label) in [
+            (Page::Connection, "连接"),
+            (Page::Nodes, "节点"),
+            (Page::Settings, "设置"),
+        ] {
             let selected = self.page == page;
-            let response = ui.add_sized(
-                [ui.available_width(), 40.0],
-                Button::new(RichText::new(label).size(14.0).color(if selected {
-                    TEXT
-                } else {
-                    MUTED
-                }))
-                .fill(if selected { PANEL } else { SIDE })
-                .corner_radius(8),
+            let response = flat_button(
+                ui,
+                RichText::new(label)
+                    .size(13.0)
+                    .color(if selected { TEXT } else { MUTED }),
+                if selected { CONTROL } else { SIDE },
+                vec2(ui.available_width(), 34.0),
+                true,
             );
-            if selected {
-                let pos = response.rect.left_center();
-                ui.painter().rect_filled(
-                    Rect::from_center_size(pos + vec2(2.0, 0.0), vec2(3.0, 16.0)),
-                    2,
-                    ACCENT,
-                );
-            }
-            nav_icon(
-                ui.painter(),
-                response.rect.left_center() + vec2(22.0, 0.0),
-                page,
-                if selected { ACCENT } else { DIM },
-            );
-            if wave(ui, &response).clicked() {
+            if response.clicked() {
                 self.page = page;
             }
         }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(
-                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .monospace()
-                    .color(DIM)
-                    .size(11.0),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                status_dot(ui, self.state.color());
-                ui.label(RichText::new("Mihomo").color(MUTED).monospace().size(12.0));
-            });
-        });
     }
 
     fn connection(&mut self, ui: &mut Ui) {
-        ui.label(heading("连接", 28.0));
-        ui.add_space(12.0);
-        self.hero(ui);
-        ui.add_space(12.0);
+        ui.label(heading("连接", 21.0));
+        ui.add_space(13.0);
         let mut next = self.settings.clone();
         card(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.label(heading("代理", 14.0));
+                ui.label(quiet(self.state.title()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.connection_actions(ui)
+                });
+            });
+            if self.state.online() {
+                if let State::Online(port) = self.state {
+                    ui.label(quiet(format!("127.0.0.1:{port}")));
+                }
+                match &self.latency {
+                    Some(Ok(ms)) => {
+                        ui.label(
+                            RichText::new(format!("节点可达 · {ms} ms"))
+                                .color(GREEN)
+                                .size(11.0),
+                        );
+                    }
+                    Some(Err(error)) => {
+                        ui.label(RichText::new(error).color(ERROR).size(11.0));
+                    }
+                    None => {}
+                }
+            } else if matches!(self.state, State::Connecting)
+                && self.settings.capture == Capture::Tun
+            {
+                ui.label(quiet("正在等待管理员授权。"));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
                 ui.label(heading("当前节点", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, "+ 添加节点", false, !self.state.busy()).clicked() {
-                        self.import = Some(Import::default());
-                    }
                     if let Some(node) = self.settings.node() {
+                        if button(ui, "+ 添加节点", false, !self.state.busy()).clicked() {
+                            self.import = Some(Import::default());
+                        }
                         ui.add_enabled_ui(!self.state.busy(), |ui| {
                             ComboBox::from_id_salt("active-node")
                                 .width(200.0)
@@ -293,10 +313,9 @@ impl App {
                     }
                 });
             });
-        });
-        ui.add_space(12.0);
-        card(ui, |ui| {
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.set_height(29.0);
                 ui.label(heading("接管方式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for capture in [Capture::Tun, Capture::System] {
@@ -318,10 +337,9 @@ impl App {
                     }
                 });
             });
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
+                ui.set_height(29.0);
                 ui.label(heading("分流模式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for mode in Mode::ALL.into_iter().rev() {
@@ -333,8 +351,10 @@ impl App {
                     }
                 });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(quiet(next.mode.detail()));
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(quiet(next.mode.detail()));
+                });
             });
         });
         if next.selected != self.settings.selected
@@ -345,103 +365,45 @@ impl App {
         }
     }
 
-    fn hero(&mut self, ui: &mut Ui) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 194.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 16, Color32::from_rgb(44, 37, 33));
-        ui.painter().rect_stroke(
-            rect,
-            16,
-            Stroke::new(1.0_f32, Color32::from_rgb(78, 56, 45)),
-            StrokeKind::Inside,
-        );
-        let center = pos2(rect.right() - 110.0, rect.center().y);
-        paint_signal(ui.painter_at(rect.shrink(2.0)), center, self.state);
-        let left = Rect::from_min_max(
-            rect.min + vec2(21.0, 15.0),
-            pos2(rect.right() - 200.0, rect.bottom() - 12.0),
-        );
-        ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            ui.horizontal(|ui| {
-                status_dot(ui, self.state.color());
-                ui.label(quiet(self.settings.capture.label()));
-            });
-            ui.add_space(5.0);
-            ui.label(heading(self.state.title(), 30.0));
-            let detail = match self.state {
-                State::Connecting if self.settings.capture == Capture::Tun => {
-                    "请在系统提示中授权开启 TUN。".into()
-                }
-                State::Online(port) => {
-                    format!("127.0.0.1:{port}  ·  {}", self.settings.mode.label())
-                }
-                State::Connecting | State::Disconnecting => "正在应用代理设置。".into(),
-                _ if self.settings.node().is_none() => "粘贴一个节点链接即可开始。".into(),
-                _ => "连接后将使用当前节点。".into(),
+    fn connection_actions(&mut self, ui: &mut Ui) {
+        if self.state.online() {
+            if button(ui, "断开", false, !self.testing).clicked() {
+                self.state = State::Disconnecting;
+                self.dispatch(Action::Disconnect);
+            }
+            let test = if self.testing {
+                "测试中…"
+            } else {
+                "测试节点"
             };
-            ui.label(quiet(detail));
-            ui.add_space(13.0);
-            ui.horizontal(|ui| {
-                if self.state.online() {
-                    if button(ui, "断开", true, !self.testing).clicked() {
-                        self.state = State::Disconnecting;
-                        self.dispatch(Action::Disconnect);
-                    }
-                    if button(
-                        ui,
-                        if self.testing {
-                            "测试中…"
-                        } else {
-                            "测试节点"
-                        },
-                        false,
-                        !self.testing,
-                    )
-                    .clicked()
-                    {
-                        self.testing = true;
-                        self.latency = None;
-                        self.dispatch(Action::Test);
-                    }
+            if button(ui, test, false, !self.testing).clicked() {
+                self.testing = true;
+                self.latency = None;
+                self.dispatch(Action::Test);
+            }
+        } else {
+            let label = if self.state.busy() {
+                "请稍候…"
+            } else if self.settings.node().is_some() {
+                "连接"
+            } else {
+                "添加节点"
+            };
+            if button(ui, label, true, !self.state.busy()).clicked() {
+                if self.settings.node().is_some() {
+                    self.connect();
                 } else {
-                    let label = if self.state.busy() {
-                        "请稍候…"
-                    } else if self.settings.node().is_some() {
-                        "连接"
-                    } else {
-                        "+ 添加节点"
-                    };
-                    if button(ui, label, true, !self.state.busy()).clicked() {
-                        if self.settings.node().is_some() {
-                            self.connect();
-                        } else {
-                            self.import = Some(Import::default());
-                        }
-                    }
-                }
-            });
-            if self.state.online() {
-                match &self.latency {
-                    Some(Ok(ms)) => {
-                        ui.label(
-                            RichText::new(format!("节点可达 · {ms} ms"))
-                                .color(GREEN)
-                                .size(11.0),
-                        );
-                    }
-                    Some(Err(error)) => {
-                        ui.label(RichText::new(error).color(ERROR).size(11.0));
-                    }
-                    None => {}
+                    self.import = Some(Import::default());
                 }
             }
-        });
+        }
     }
 
     fn nodes(&mut self, ui: &mut Ui) {
         let now = ui.input(|input| input.time);
         ui.horizontal(|ui| {
-            ui.label(heading("节点", 28.0));
+            ui.set_height(32.0);
+            ui.label(heading("节点", 21.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, "+ 添加节点", true, !self.state.busy()).clicked() {
                     self.import = Some(Import::default());
@@ -469,7 +431,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(36.0);
                     ui.label(heading("还没有节点", 19.0));
-                    ui.label(quiet("添加 VLESS 或 Hysteria 2 链接后即可连接。"));
+                    ui.label(quiet("粘贴分享链接或 Mihomo 节点配置。"));
                     ui.add_space(36.0);
                 });
             });
@@ -550,6 +512,122 @@ impl App {
         }
     }
 
+    fn preferences(&mut self, ui: &mut Ui) {
+        ui.label(heading("设置", 21.0));
+        ui.add_space(13.0);
+        let mut next = self.settings.clone();
+        card(ui, |ui| {
+            settings_toggle(ui, "打开时连接上次节点", &mut next.connect_on_open);
+            ui.add_space(9.0);
+            settings_toggle(ui, "打开时检查更新", &mut next.check_updates_on_open);
+        });
+        if next.connect_on_open != self.settings.connect_on_open
+            || next.check_updates_on_open != self.settings.check_updates_on_open
+        {
+            self.commit(next, false);
+        }
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.label(heading(
+                    format!("版本  {}", env!("CARGO_PKG_VERSION")),
+                    14.0,
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &self.update {
+                        UpdateState::Checking => {
+                            ui.label(quiet("正在检查…"));
+                        }
+                        UpdateState::Downloading => {
+                            ui.label(quiet("正在下载并校验…"));
+                        }
+                        UpdateState::Available(update) => {
+                            if button(ui, "下载更新", true, true).clicked() {
+                                self.download_update(ui.ctx(), update.clone());
+                            } else {
+                                ui.label(quiet(format!("有新版本 {}", update.version)));
+                            }
+                        }
+                        UpdateState::Downloaded(path) => {
+                            if button(ui, "打开目录", false, true).clicked()
+                                && let Some(dir) = path.parent()
+                                && let Err(error) = update::open_folder(dir)
+                            {
+                                self.update = UpdateState::Failed(error.to_string());
+                            }
+                        }
+                        _ => {
+                            if button(ui, "检查更新", false, true).clicked() {
+                                self.check_update(ui.ctx());
+                            }
+                        }
+                    }
+                });
+            });
+            match &self.update {
+                UpdateState::Current => {
+                    ui.label(quiet("已是最新版本。"));
+                }
+                UpdateState::Downloaded(_) => {
+                    ui.label(quiet(
+                        "更新包已通过校验。退出应用后，用更新包替换当前版本。",
+                    ));
+                }
+                UpdateState::Failed(error) => {
+                    ui.label(RichText::new(error).size(12.0).color(ERROR));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn release_proxy(&self) -> Option<u16> {
+        if let State::Online(port) = self.state
+            && self.settings.capture == Capture::System
+        {
+            Some(port)
+        } else {
+            None
+        }
+    }
+
+    fn check_update(&mut self, ctx: &egui::Context) {
+        let proxy = self.release_proxy();
+        self.update = UpdateState::Checking;
+        self.start_update_job(ctx, move || match update::check(proxy) {
+            Ok(Some(update)) => UpdateState::Available(update),
+            Ok(None) => UpdateState::Current,
+            Err(error) => UpdateState::Failed(format!("无法检查更新。{error:#}")),
+        });
+    }
+
+    fn download_update(&mut self, ctx: &egui::Context, update: Update) {
+        let Some(root) = self.settings_path.parent().map(PathBuf::from) else {
+            return;
+        };
+        let proxy = self.release_proxy();
+        self.update = UpdateState::Downloading;
+        self.start_update_job(ctx, move || match update::download(update, &root, proxy) {
+            Ok(path) => UpdateState::Downloaded(path),
+            Err(error) => UpdateState::Failed(format!("更新下载失败。{error:#}")),
+        });
+    }
+
+    fn start_update_job(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> UpdateState + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.update_job = Some(receiver);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(work());
+            ctx.request_repaint();
+        });
+    }
+
     fn import_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut import) = self.import.take() else {
             return;
@@ -559,16 +637,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.label(heading("添加节点", 22.0));
-                ui.label(quiet(
-                    "支持 VLESS、Hysteria 2 和 luibrdg 批量链接，每行一条。",
-                ));
+                ui.label(quiet("粘贴分享链接或 Mihomo 节点配置。多个链接每行一条。"));
                 ui.add_space(8.0);
                 let editor = ui.add(
                     TextEdit::multiline(&mut import.text)
                         .desired_rows(5)
                         .desired_width(f32::INFINITY)
                         .char_limit(links::MAX_SHARE_BYTES)
-                        .hint_text("vless://…\nhy2://…")
+                        .hint_text("节点链接 · luibrdg:// · Mihomo YAML")
                         .font(TextStyle::Monospace),
                 );
                 if !import.focused {
@@ -685,27 +761,32 @@ impl App {
 
 fn import_nodes(current: &Settings, text: &str) -> Result<Settings> {
     let mut next = current.clone();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let nodes = links::import(line)
-            .map_err(|error| anyhow::anyhow!("第 {} 行 · {error:#}", index + 1))?;
-        for node in nodes {
-            if !next
-                .nodes
-                .iter()
-                .any(|saved| saved.outbound == node.outbound)
-            {
-                if next.node().is_none() {
-                    next.selected = Some(node.id.clone());
-                }
-                next.nodes.push(node);
+    for node in links::import_text(text)? {
+        if !next
+            .nodes
+            .iter()
+            .any(|saved| saved.outbound == node.outbound)
+        {
+            if next.node().is_none() {
+                next.selected = Some(node.id.clone());
             }
+            next.nodes.push(node);
         }
     }
     ensure!(next.nodes.len() > current.nodes.len(), "这些节点已在列表中");
     Ok(next)
+}
+
+fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.set_height(29.0);
+        ui.label(heading(label, 14.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if segment(ui, if *enabled { "开启" } else { "关闭" }, *enabled, true).clicked() {
+                *enabled = !*enabled;
+            }
+        });
+    });
 }
 
 fn clipped_name(label: &str) -> String {
@@ -741,14 +822,29 @@ fn theme(ctx: &egui::Context) {
     };
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = PANEL;
+    style.visuals.window_stroke = Stroke::NONE;
+    style.visuals.window_corner_radius = CornerRadius::same(RADIUS);
+    style.visuals.menu_corner_radius = CornerRadius::same(RADIUS);
+    style.visuals.window_shadow = egui::epaint::Shadow::NONE;
+    style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    style.visuals.text_edit_bg_color = Some(BG);
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.30);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(49, 44, 41);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(63, 50, 43);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.65));
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(74, 55, 45);
+    style.visuals.selection.stroke = Stroke::NONE;
+    let widgets = &mut style.visuals.widgets;
+    for (widget, fill) in [
+        (&mut widgets.noninteractive, PANEL),
+        (&mut widgets.inactive, CONTROL),
+        (&mut widgets.hovered, CONTROL.lerp_to_gamma(TEXT, 0.10)),
+        (&mut widgets.active, CONTROL.lerp_to_gamma(TEXT, 0.16)),
+        (&mut widgets.open, CONTROL.lerp_to_gamma(TEXT, 0.10)),
+    ] {
+        widget.bg_stroke = Stroke::NONE;
+        widget.corner_radius = CornerRadius::same(RADIUS);
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.expansion = 0.0;
+    }
     style.spacing.button_padding = vec2(12.0, 6.0);
     style.spacing.item_spacing = vec2(8.0, 5.0);
     ctx.set_style(style);
@@ -765,8 +861,7 @@ fn quiet(text: impl Into<String>) -> RichText {
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(12)
+        .corner_radius(RADIUS)
         .inner_margin(Margin::symmetric(15, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -777,8 +872,7 @@ fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 fn dialog_frame() -> Frame {
     Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(15)
+        .corner_radius(RADIUS)
         .inner_margin(22)
 }
 
@@ -788,39 +882,38 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
             .size(13.0)
             .strong()
             .color(if primary { ACCENT_INK } else { TEXT });
-    let button = Button::new(label)
-        .fill(if primary {
-            ACCENT
-        } else {
-            Color32::from_rgb(56, 48, 43)
-        })
-        .stroke(Stroke::NONE)
-        .corner_radius(16)
-        .min_size(vec2(70.0, 32.0));
-    let response = ui.add_enabled(enabled, button);
-    wave(ui, &response)
+    flat_button(
+        ui,
+        label,
+        if primary { ACCENT } else { CONTROL },
+        vec2(70.0, 32.0),
+        enabled,
+    )
 }
 
 fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
-    let button =
-        Button::new(
-            RichText::new(text)
-                .size(12.0)
-                .color(if selected { ACCENT } else { MUTED }),
-        )
-        .fill(if selected {
-            Color32::from_rgb(67, 48, 40)
-        } else {
-            Color32::TRANSPARENT
+    let label = RichText::new(text)
+        .size(12.0)
+        .color(if selected { ACCENT_INK } else { MUTED });
+    flat_button(
+        ui,
+        label,
+        if selected { ACCENT } else { CONTROL },
+        vec2(57.0, 29.0),
+        enabled,
+    )
+}
+
+fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled: bool) -> Response {
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = fill;
+            widgets.hovered.weak_bg_fill = fill.lerp_to_gamma(TEXT, 0.11);
+            widgets.active.weak_bg_fill = fill.lerp_to_gamma(TEXT, 0.18);
+            ui.add_enabled(enabled, Button::new(label).min_size(size))
         })
-        .stroke(if selected {
-            Stroke::new(1.0_f32, Color32::from_rgb(108, 68, 51))
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(12)
-        .min_size(vec2(57.0, 28.0));
-    let response = ui.add_enabled(enabled, button);
+        .inner;
     wave(ui, &response)
 }
 
@@ -848,78 +941,4 @@ fn wave(ui: &Ui, response: &Response) -> Response {
         }
     }
     response.clone()
-}
-
-fn status_dot(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 17.0), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), 6.0, color.gamma_multiply(0.14));
-    ui.painter().circle_filled(rect.center(), 3.0, color);
-}
-
-fn nav_icon(painter: &Painter, center: Pos2, page: Page, color: Color32) {
-    match page {
-        Page::Connection => {
-            painter.circle_stroke(center, 6.0, Stroke::new(1.3_f32, color));
-            painter.circle_filled(center, 2.0, color);
-        }
-        Page::Nodes => {
-            for offset in [-4.0, 0.0, 4.0] {
-                painter.line_segment(
-                    [center + vec2(-6.0, offset), center + vec2(6.0, offset)],
-                    Stroke::new(1.3_f32, color),
-                );
-            }
-        }
-    }
-}
-
-fn paint_logo(painter: &Painter, rect: Rect) {
-    painter.rect_filled(rect, 9, ACCENT);
-    let center = rect.center();
-    for i in 0..3 {
-        let x = center.x + (i as f32 - 1.0) * 5.0;
-        let height = 4.0 + i as f32 * 4.0;
-        painter.line_segment(
-            [pos2(x, center.y + 5.0), pos2(x, center.y + 5.0 - height)],
-            Stroke::new(2.1_f32, ACCENT_INK),
-        );
-    }
-}
-
-fn paint_signal(painter: Painter, center: Pos2, state: State) {
-    let ink = if state.online() { GREEN } else { ACCENT };
-    let accent = Color32::from_rgb(176, 101, 75);
-    for index in 0..9 {
-        let radius = 24.0 + index as f32 * 7.7;
-        painter.circle_filled(
-            center,
-            88.0 - index as f32 * 7.0,
-            accent.gamma_multiply(0.025),
-        );
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(1.0_f32, accent.gamma_multiply(0.40 - index as f32 * 0.036)),
-        );
-    }
-    painter.circle_filled(center, 26.0, Color32::from_rgb(57, 43, 37));
-    painter.circle_stroke(center, 26.0, Stroke::new(1.0_f32, ink.gamma_multiply(0.56)));
-    painter.circle_filled(center, 7.0, ink);
-    for (offset, radius) in [
-        (vec2(39.0, -34.0), 2.9),
-        (vec2(-51.0, 33.0), 2.2),
-        (vec2(70.0, 24.0), 1.8),
-    ] {
-        painter.circle_filled(center + offset, radius, ink.gamma_multiply(0.76));
-    }
-}
-
-fn icon_data() -> IconData {
-    let data = include_bytes!("../assets/icon.rgba");
-    IconData {
-        rgba: data.to_vec(),
-        width: 64,
-        height: 64,
-    }
 }
