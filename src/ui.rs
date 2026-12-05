@@ -3,11 +3,19 @@ use crate::{
     engine::{Action, Backend, Event},
     links,
     store::{self, Settings},
+    tray::Tray,
     update::{self, Update},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, *};
-use std::{collections::HashSet, fs::File, path::PathBuf, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    fs::File,
+    path::PathBuf,
+    sync::{OnceLock, mpsc},
+    thread,
+    time::Duration,
+};
 
 const BG: Color32 = Color32::from_rgb(31, 31, 30);
 const SIDE: Color32 = Color32::from_rgb(25, 25, 24);
@@ -27,7 +35,11 @@ pub fn run() -> Result<()> {
         .with_min_inner_size([800.0, 530.0])
         .with_title("HopLine")
         .with_app_id("com.melboard.hopline")
-        .with_icon(IconData::default());
+        .with_icon(IconData {
+            rgba: crate::tray::APP_ICON.to_vec(),
+            width: 64,
+            height: 64,
+        });
     let options = eframe::NativeOptions {
         viewport: window,
         ..Default::default()
@@ -110,6 +122,7 @@ impl State {
 
 struct App {
     backend: Backend,
+    tray: Option<Tray>,
     _lock: File,
     settings_path: PathBuf,
     settings: Settings,
@@ -144,6 +157,7 @@ impl App {
             .unwrap_or_default();
         let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
+            tray: Tray::new(ctx).ok(),
             _lock: lock,
             settings_path,
             settings,
@@ -169,6 +183,12 @@ impl App {
     }
 
     fn show(&mut self, ctx: &egui::Context) {
+        if self.tray.as_ref().is_some_and(|tray| !tray.exiting())
+            && ctx.input(|input| input.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
             self.update = result;
             self.update_job = None;
@@ -295,18 +315,20 @@ impl App {
                             self.import = Some(Import::default());
                         }
                         ui.add_enabled_ui(!self.state.busy(), |ui| {
-                            ComboBox::from_id_salt("active-node")
+                            let combo = ComboBox::from_id_salt("active-node")
                                 .width(200.0)
                                 .selected_text(clipped_name(&node.label))
                                 .show_ui(ui, |ui| {
                                     for node in &self.settings.nodes {
-                                        ui.selectable_value(
+                                        let choice = ui.selectable_value(
                                             &mut next.selected,
                                             Some(node.id.clone()),
                                             clipped_name(&node.label),
                                         );
+                                        wave(ui, &choice);
                                     }
                                 });
+                            wave(ui, &combo.response);
                         });
                     } else {
                         ui.label(quiet("未添加节点"));
@@ -318,23 +340,25 @@ impl App {
                 ui.set_height(29.0);
                 ui.label(heading("接管方式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for capture in [Capture::Tun, Capture::System] {
-                        if segment(
-                            ui,
-                            capture.label(),
-                            next.capture == capture,
-                            !self.state.busy(),
-                        )
-                        .on_hover_text(if capture == Capture::Tun {
-                            "接管系统流量，需要管理员授权"
-                        } else {
-                            "接管遵循系统代理的应用"
-                        })
-                        .clicked()
-                        {
-                            next.capture = capture;
+                    segment_group(ui, |ui| {
+                        for capture in [Capture::Tun, Capture::System] {
+                            if segment(
+                                ui,
+                                capture.label(),
+                                next.capture == capture,
+                                !self.state.busy(),
+                            )
+                            .on_hover_text(if capture == Capture::Tun {
+                                "接管系统流量，需要管理员授权"
+                            } else {
+                                "接管遵循系统代理的应用"
+                            })
+                            .clicked()
+                            {
+                                next.capture = capture;
+                            }
                         }
-                    }
+                    });
                 });
             });
             ui.add_space(10.0);
@@ -342,13 +366,15 @@ impl App {
                 ui.set_height(29.0);
                 ui.label(heading("分流模式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for mode in Mode::ALL.into_iter().rev() {
-                        if segment(ui, mode.label(), next.mode == mode, !self.state.busy())
-                            .clicked()
-                        {
-                            next.mode = mode;
+                    segment_group(ui, |ui| {
+                        for mode in Mode::ALL.into_iter().rev() {
+                            if segment(ui, mode.label(), next.mode == mode, !self.state.busy())
+                                .clicked()
+                            {
+                                next.mode = mode;
+                            }
                         }
-                    }
+                    });
                 });
             });
             ui.horizontal(|ui| {
@@ -405,7 +431,7 @@ impl App {
             ui.set_height(32.0);
             ui.label(heading("节点", 21.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "+ 添加节点", true, !self.state.busy()).clicked() {
+                if button(ui, "添加节点", true, !self.state.busy()).clicked() {
                     self.import = Some(Import::default());
                 }
                 if !self.settings.nodes.is_empty() {
@@ -442,11 +468,8 @@ impl App {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     let mut marked = self.sharing.contains(&node.id);
-                    if ui
-                        .checkbox(&mut marked, "")
-                        .on_hover_text("选中以分享")
-                        .changed()
-                    {
+                    let checkbox = ui.checkbox(&mut marked, "").on_hover_text("选中以分享");
+                    if wave(ui, &checkbox).changed() {
                         self.copied_at = None;
                         if marked {
                             self.sharing.insert(node.id.clone());
@@ -580,6 +603,12 @@ impl App {
                 _ => {}
             }
         });
+        ui.add_space(11.0);
+        ui.label(
+            RichText::new(format!("内核基于 Mihomo 版本 {}", kernel_version()))
+                .size(11.0)
+                .color(MUTED.gamma_multiply(0.76)),
+        );
     }
 
     fn release_proxy(&self) -> Option<u16> {
@@ -636,17 +665,34 @@ impl App {
             .frame(dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.label(heading("添加节点", 22.0));
-                ui.label(quiet("粘贴分享链接或 Mihomo 节点配置。多个链接每行一条。"));
-                ui.add_space(8.0);
-                let editor = ui.add(
-                    TextEdit::multiline(&mut import.text)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY)
-                        .char_limit(links::MAX_SHARE_BYTES)
-                        .hint_text("节点链接 · luibrdg:// · Mihomo YAML")
-                        .font(TextStyle::Monospace),
-                );
+                ui.label(heading("添加节点", 21.0));
+                ui.add_space(10.0);
+                let editor = Frame::new()
+                    .fill(BG)
+                    .corner_radius(RADIUS)
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .max_height(128.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::multiline(&mut import.text)
+                                        .desired_rows(4)
+                                        .desired_width(ui.available_width())
+                                        .margin(Margin::same(12))
+                                        .frame(false)
+                                        .char_limit(links::MAX_SHARE_BYTES)
+                                        .hint_text(
+                                            RichText::new("此处填写节点")
+                                                .color(Color32::from_gray(107)),
+                                        )
+                                        .hint_text_font(TextStyle::Body)
+                                        .font(TextStyle::Monospace),
+                                )
+                            })
+                            .inner
+                    })
+                    .inner;
                 if !import.focused {
                     editor.request_focus();
                     import.focused = true;
@@ -782,9 +828,26 @@ fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
         ui.set_height(29.0);
         ui.label(heading(label, 14.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if segment(ui, if *enabled { "开启" } else { "关闭" }, *enabled, true).clicked() {
+            let (rect, response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+            if response.clicked() {
                 *enabled = !*enabled;
             }
+            response
+                .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *enabled, label));
+            let fraction = ui.ctx().animate_bool(response.id, *enabled);
+            let fill = CONTROL.lerp_to_gamma(ACCENT, fraction);
+            let fill = if response.hovered() || response.has_focus() {
+                fill.lerp_to_gamma(TEXT, 0.12)
+            } else {
+                fill
+            };
+            ui.painter().rect_filled(rect, RADIUS, fill);
+            let left = rect.left() + 11.0;
+            let right = rect.right() - 11.0;
+            let center = pos2(egui::lerp(left..=right, fraction), rect.center().y);
+            ui.painter()
+                .circle_filled(center, 6.0, MUTED.lerp_to_gamma(ACCENT_INK, fraction));
+            wave(ui, &response).on_hover_text(if *enabled { "开启" } else { "关闭" });
         });
     });
 }
@@ -858,6 +921,19 @@ fn quiet(text: impl Into<String>) -> RichText {
     RichText::new(text).size(12.0).color(MUTED)
 }
 
+fn kernel_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../scripts/upstream.json"))
+                .expect("valid bundled runtime manifest");
+        manifest["mihomo"]["version"]
+            .as_str()
+            .expect("pinned Mihomo version")
+            .to_owned()
+    })
+}
+
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
@@ -885,7 +961,11 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
     flat_button(
         ui,
         label,
-        if primary { ACCENT } else { CONTROL },
+        if primary {
+            ACCENT
+        } else {
+            Color32::TRANSPARENT
+        },
         vec2(70.0, 32.0),
         enabled,
     )
@@ -894,14 +974,29 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
 fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
     let label = RichText::new(text)
         .size(12.0)
-        .color(if selected { ACCENT_INK } else { MUTED });
+        .color(if selected { ACCENT } else { MUTED });
     flat_button(
         ui,
         label,
-        if selected { ACCENT } else { CONTROL },
-        vec2(57.0, 29.0),
+        if selected {
+            CONTROL
+        } else {
+            Color32::TRANSPARENT
+        },
+        vec2(55.0, 27.0),
         enabled,
     )
+}
+
+fn segment_group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(BG)
+        .corner_radius(RADIUS)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(body);
+        });
 }
 
 fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled: bool) -> Response {
@@ -909,8 +1004,13 @@ fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled:
         .scope(|ui| {
             let widgets = &mut ui.visuals_mut().widgets;
             widgets.inactive.weak_bg_fill = fill;
-            widgets.hovered.weak_bg_fill = fill.lerp_to_gamma(TEXT, 0.11);
-            widgets.active.weak_bg_fill = fill.lerp_to_gamma(TEXT, 0.18);
+            let base = if fill == Color32::TRANSPARENT {
+                CONTROL
+            } else {
+                fill
+            };
+            widgets.hovered.weak_bg_fill = base.lerp_to_gamma(TEXT, 0.08);
+            widgets.active.weak_bg_fill = base.lerp_to_gamma(TEXT, 0.14);
             ui.add_enabled(enabled, Button::new(label).min_size(size))
         })
         .inner;
@@ -920,25 +1020,79 @@ fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled:
 fn wave(ui: &Ui, response: &Response) -> Response {
     let id = response.id.with("ripple");
     let now = ui.input(|input| input.time);
-    if response.clicked() {
-        let origin = response
-            .interact_pointer_pos()
+    let pressed =
+        response.is_pointer_button_down_on() && ui.input(|input| input.pointer.any_pressed());
+    let keyboard_click = response.clicked() && response.interact_pointer_pos().is_none();
+    if pressed || keyboard_click {
+        let origin = ui
+            .input(|input| input.pointer.interact_pos())
+            .filter(|position| response.rect.contains(*position))
             .unwrap_or(response.rect.center());
         ui.data_mut(|data| data.insert_temp(id, (now, origin)));
     }
     if let Some((started, origin)) = ui.data(|data| data.get_temp::<(f64, Pos2)>(id)) {
         let t = ((now - started) / 0.52) as f32;
         if t < 1.0 {
-            let tint = Color32::from_white_alpha((42.0 * (1.0 - t)) as u8);
-            ui.painter_at(response.rect.shrink(1.0)).circle_filled(
-                origin,
-                response.rect.size().length() * t.sqrt(),
-                tint,
-            );
+            if t > 0.0 {
+                let tint = Color32::from_white_alpha((42.0 * (1.0 - t)) as u8);
+                let rect = response.rect;
+                let points = ripple_points(rect, origin, rect.size().length() * t.sqrt());
+                ui.painter_at(rect)
+                    .add(Shape::convex_polygon(points, tint, Stroke::NONE));
+            }
             ui.ctx().request_repaint();
         } else {
             ui.data_mut(|data| data.remove::<(f64, Pos2)>(id));
         }
     }
     response.clone()
+}
+
+fn ripple_points(rect: Rect, origin: Pos2, radius: f32) -> Vec<Pos2> {
+    let rounding = f32::from(RADIUS).min(rect.width().min(rect.height()) * 0.5);
+    let inner = rect.shrink(rounding);
+    let inside = |point: Pos2| (point - inner.clamp(point)).length_sq() <= rounding * rounding;
+    let origin = if inside(origin) {
+        origin
+    } else {
+        inner.clamp(origin)
+    };
+    // Follow a disk from the press point, clipping its perimeter to the
+    // same rounded rectangle painted for the control.
+    (0..80)
+        .map(|step| {
+            let angle = step as f32 * std::f32::consts::TAU / 80.0;
+            let offset = vec2(angle.cos(), angle.sin()) * radius;
+            if inside(origin + offset) {
+                return origin + offset;
+            }
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..11 {
+                let middle = (lo + hi) * 0.5;
+                if inside(origin + offset * middle) {
+                    lo = middle;
+                } else {
+                    hi = middle;
+                }
+            }
+            origin + offset * lo
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ripple_stays_inside_rounded_controls() {
+        let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(70.0, 27.0));
+        let rounding = f32::from(RADIUS);
+        let inner = rect.shrink(rounding);
+        for origin in [rect.center(), rect.left_top(), rect.right_bottom()] {
+            for point in ripple_points(rect, origin, 200.0) {
+                assert!(point.distance_sq(inner.clamp(point)) <= rounding * rounding + 0.001);
+            }
+        }
+    }
 }

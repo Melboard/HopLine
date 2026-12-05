@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   desktop:
     name: ${{ matrix.target }}
@@ -83,6 +87,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           cd release
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
           sha256sum HopLine-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \

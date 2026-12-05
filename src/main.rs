@@ -5,6 +5,7 @@ mod engine;
 mod links;
 mod store;
 mod sysproxy;
+mod tray;
 mod ui;
 mod update;
 

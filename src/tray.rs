@@ -1,0 +1,153 @@
+use anyhow::Result;
+use eframe::egui::{Context, ViewportCommand};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub const APP_ICON: &[u8] = include_bytes!("../assets/icon.rgba");
+
+#[derive(Clone)]
+struct Actions {
+    ctx: Context,
+    exiting: Arc<AtomicBool>,
+}
+
+impl Actions {
+    fn show(&self) {
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn exit(&self) {
+        self.exiting.store(true, Ordering::Relaxed);
+        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
+
+pub struct Tray {
+    actions: Actions,
+    _native: platform::Native,
+}
+
+impl Tray {
+    pub fn new(ctx: &Context) -> Result<Self> {
+        let actions = Actions {
+            ctx: ctx.clone(),
+            exiting: Arc::new(AtomicBool::new(false)),
+        };
+        let native = platform::register(&actions)?;
+        Ok(Self {
+            actions,
+            _native: native,
+        })
+    }
+
+    pub fn exiting(&self) -> bool {
+        self.actions.exiting.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+mod platform {
+    use super::*;
+    use tray_icon::{
+        Icon, TrayIcon, TrayIconBuilder,
+        menu::{Menu, MenuEvent, MenuItem},
+    };
+
+    pub type Native = TrayIcon;
+
+    pub fn register(actions: &Actions) -> Result<Native> {
+        let open = MenuItem::new("显示 HopLine", true, None);
+        let exit = MenuItem::new("退出", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[&open, &exit])?;
+        let builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("HopLine");
+        #[cfg(windows)]
+        let builder = builder.with_icon(Icon::from_rgba(APP_ICON.to_vec(), 64, 64)?);
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .with_icon_templated(Icon::from_rgba(
+                include_bytes!("../assets/tray-mac.rgba").to_vec(),
+                18,
+                18,
+            )?)
+            .with_autosave_name("com.melboard.hopline.status");
+        let tray = builder.build()?;
+        let actions = actions.clone();
+        let open_id = open.id().clone();
+        let exit_id = exit.id().clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == open_id {
+                actions.show();
+            } else if event.id == exit_id {
+                actions.exit();
+            }
+        }));
+        Ok(tray)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use ksni::{
+        Icon, MenuItem, Tray as LinuxTray,
+        blocking::{Handle, TrayMethods},
+        menu::StandardItem,
+    };
+
+    pub type Native = Handle<Actions>;
+
+    impl LinuxTray for Actions {
+        fn id(&self) -> String {
+            "com.melboard.hopline".into()
+        }
+
+        fn title(&self) -> String {
+            "HopLine".into()
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            let argb = APP_ICON
+                .chunks_exact(4)
+                .flat_map(|rgba| [rgba[3], rgba[0], rgba[1], rgba[2]])
+                .collect();
+            vec![Icon {
+                width: 64,
+                height: 64,
+                data: argb,
+            }]
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.show();
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            vec![
+                StandardItem {
+                    label: "显示 HopLine".into(),
+                    activate: Box::new(|tray| tray.show()),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "退出".into(),
+                    activate: Box::new(|tray| tray.exit()),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    pub fn register(actions: &Actions) -> Result<Native> {
+        Ok(actions.clone().spawn()?)
+    }
+}
