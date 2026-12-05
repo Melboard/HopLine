@@ -1,0 +1,888 @@
+use crate::{
+    config::{self, Capture, Mode},
+    links::{CORE_NODE, Node},
+    store, sysproxy,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const TICK: Duration = Duration::from_millis(300);
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
+const LOOPBACK: &str = "127.0.0.1:0";
+
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    capture: Capture,
+    controller: SocketAddr,
+    port: u16,
+    secret: String,
+    journal: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Ready,
+    Stopped,
+    Error(String),
+}
+
+pub enum Action {
+    Connect(Box<Node>, Mode, Capture),
+    Disconnect,
+    Test,
+    Shutdown,
+}
+
+pub enum Event {
+    Online(u16),
+    Offline,
+    Error(String),
+    Latency(Result<u64, String>),
+}
+
+pub struct Backend {
+    pub send: mpsc::Sender<Action>,
+    pub events: mpsc::Receiver<Event>,
+    cancelled: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Backend {
+    pub fn spawn(dir: PathBuf, ctx: eframe::egui::Context) -> Self {
+        let (send, commands) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let thread = thread::spawn(move || {
+            let notify = |event| {
+                let _ = event_tx.send(event);
+                ctx.request_repaint();
+            };
+            let mut session: Option<Session> = None;
+            let journal = dir.join("system-proxy.json");
+            if let Err(error) = sysproxy::recover(&journal) {
+                notify(Event::Error(format!("系统代理恢复失败。{error:#}")));
+            }
+            loop {
+                let action = match commands.recv_timeout(if session.is_some() {
+                    TICK
+                } else {
+                    Duration::from_secs(30)
+                }) {
+                    Ok(action) => action,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(running) = &session
+                            && running.disconnected()
+                        {
+                            let mut stopped = session.take().expect("checked session");
+                            let _ = stopped.stop();
+                            notify(Event::Error("Mihomo 已退出，代理已停止".into()));
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                match action {
+                    Action::Connect(node, mode, capture) => {
+                        if let Some(running) = &session
+                            && running.launch.capture == capture
+                            && !running.disconnected()
+                        {
+                            match running.reload(&node, mode) {
+                                Ok(()) => {
+                                    notify(Event::Online(running.launch.port));
+                                    continue;
+                                }
+                                Err(error) => {
+                                    if let Some(mut running) = session.take() {
+                                        let _ = running.stop();
+                                    }
+                                    notify(Event::Error(format!("切换配置失败。{error:#}")));
+                                    continue;
+                                }
+                            }
+                        }
+                        let previous = session.take().map_or(Ok(()), |mut running| running.stop());
+                        let started = previous.and_then(|()| {
+                            sysproxy::recover(&journal)?;
+                            Session::start(&dir, &node, mode, capture, &worker_cancelled)
+                        });
+                        match started {
+                            Ok(running) => {
+                                notify(Event::Online(running.launch.port));
+                                session = Some(running);
+                            }
+                            Err(error) => notify(Event::Error(format!("{error:#}"))),
+                        }
+                    }
+                    Action::Disconnect => {
+                        match session.take().map_or(Ok(()), |mut running| running.stop()) {
+                            Ok(()) => notify(Event::Offline),
+                            Err(error) => notify(Event::Error(format!("{error:#}"))),
+                        }
+                    }
+                    Action::Test => {
+                        let result = session
+                            .as_ref()
+                            .context("请先连接节点")
+                            .and_then(Session::delay);
+                        notify(Event::Latency(result.map_err(|error| error.to_string())));
+                    }
+                    Action::Shutdown => break,
+                }
+            }
+        });
+        Self {
+            send,
+            events,
+            cancelled,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        let _ = self.send.send(Action::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct Session {
+    stream: TcpStream,
+    launch: Launch,
+    approval: Option<Child>,
+    folder: tempfile::TempDir,
+    cache: PathBuf,
+    stopped: bool,
+}
+
+impl Session {
+    fn start(
+        dir: &Path,
+        node: &Node,
+        mode: Mode,
+        capture: Capture,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        let folder = tempfile::Builder::new()
+            .prefix("session-")
+            .tempdir_in(dir)?;
+        let assets = assets_dir()?;
+        let cache = dir.join("rule-cache");
+        let session_rules = folder.path().join("rules");
+        fs::create_dir_all(&session_rules)?;
+        for (name, _) in config::RULES {
+            let filename = format!("{name}.mrs");
+            let cached = cache.join(&filename);
+            let seed = assets.join("rules").join(&filename);
+            let source = if cached.is_file() { cached } else { seed };
+            if source.is_file() {
+                let target = session_rules.join(&filename);
+                fs::copy(&source, &target)?;
+                preserve_time(
+                    &fs::File::open(source)?,
+                    &fs::File::options().write(true).open(target)?,
+                )?;
+            }
+        }
+
+        let listener = TcpListener::bind(LOOPBACK)?;
+        listener.set_nonblocking(true)?;
+        let token = Uuid::new_v4().simple().to_string();
+        let controller = TcpListener::bind(LOOPBACK)?;
+        let mixed = TcpListener::bind(LOOPBACK)?;
+        let launch = Launch {
+            capture,
+            controller: controller.local_addr()?,
+            port: mixed.local_addr()?.port(),
+            secret: Uuid::new_v4().simple().to_string(),
+            journal: dir.join("system-proxy.json"),
+        };
+        let rendered = config::render(
+            node,
+            mode,
+            capture,
+            launch.controller,
+            launch.port,
+            &launch.secret,
+        );
+        store::write(&folder.path().join("config.yaml"), &rendered)?;
+        store::write(&folder.path().join("launch.json"), &launch)?;
+        drop((controller, mixed));
+        let address = listener.local_addr()?.to_string();
+        let args = [
+            OsStr::new("--engine-worker"),
+            OsStr::new(&address),
+            OsStr::new(&token),
+            folder.path().as_os_str(),
+        ];
+        let mut approval = spawn_worker(&args, capture)?;
+        let deadline = Instant::now()
+            + if capture == Capture::Tun {
+                APPROVAL_TIMEOUT
+            } else {
+                START_TIMEOUT
+            };
+        let stream = (|| -> Result<TcpStream> {
+            loop {
+                ensure!(!cancelled.load(Ordering::Relaxed), "启动已取消");
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream.set_read_timeout(Some(Duration::from_millis(600)))?;
+                    let mut claimed = [0_u8; 32];
+                    if stream.read_exact(&mut claimed).is_ok() && claimed == token.as_bytes() {
+                        stream.write_all(b"y")?;
+                        return Ok(stream);
+                    }
+                }
+                if let Some(child) = &mut approval
+                    && child.try_wait()?.is_some()
+                {
+                    bail!(if capture == Capture::Tun {
+                        "TUN 未获得管理员授权"
+                    } else {
+                        "无法启动代理进程"
+                    });
+                }
+                ensure!(Instant::now() < deadline, "等待代理进程启动超时");
+                thread::sleep(Duration::from_millis(40));
+            }
+        })();
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                if let Some(mut child) = approval {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(error);
+            }
+        };
+        let mut session = Self {
+            stream,
+            launch,
+            approval,
+            folder,
+            cache,
+            stopped: false,
+        };
+        session
+            .stream
+            .set_read_timeout(Some(START_TIMEOUT + Duration::from_secs(3)))?;
+        match read_reply(&mut session.stream)? {
+            Reply::Ready => {
+                session.stream.set_nonblocking(true)?;
+                Ok(session)
+            }
+            Reply::Error(error) => bail!("{error}"),
+            Reply::Stopped => bail!("代理进程提前退出"),
+        }
+    }
+
+    fn disconnected(&self) -> bool {
+        let mut byte = [0];
+        !matches!(self.stream.peek(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        let result = (|| -> Result<()> {
+            self.stream.set_nonblocking(false)?;
+            self.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = self.stream.write_all(b"q");
+            match read_reply(&mut self.stream)? {
+                Reply::Stopped => Ok(()),
+                Reply::Error(error) => bail!("{error}"),
+                Reply::Ready => bail!("等待代理进程退出失败"),
+            }
+        })();
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(child) = &mut self.approval {
+            for _ in 0..10 {
+                if child.try_wait().unwrap_or_default().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if let Err(error) = persist_rules(self.folder.path(), &self.cache) {
+            eprintln!("rule cache: {error}");
+        }
+        result
+    }
+
+    fn delay(&self) -> Result<u64> {
+        let path = format!(
+            "/proxies/{CORE_NODE}/delay?timeout=4500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+        );
+        let value = request(&self.launch, "GET", &path, "", Duration::from_secs(5))
+            .context("节点测试超时")?;
+        value["delay"]
+            .as_u64()
+            .context("节点不可达，请检查节点信息和网络")
+    }
+
+    fn reload(&self, node: &Node, mode: Mode) -> Result<()> {
+        let config = config::render(
+            node,
+            mode,
+            self.launch.capture,
+            self.launch.controller,
+            self.launch.port,
+            &self.launch.secret,
+        );
+        let payload = serde_json::json!({"payload":config.to_string()}).to_string();
+        request(
+            &self.launch,
+            "PUT",
+            "/configs?force=true",
+            &payload,
+            START_TIMEOUT,
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn persist_rules(session: &Path, cache: &Path) -> Result<()> {
+    fs::create_dir_all(cache)?;
+    for (name, _) in config::RULES {
+        let filename = format!("{name}.mrs");
+        let source = session.join("rules").join(&filename);
+        if source.is_file() {
+            let mut target = tempfile::NamedTempFile::new_in(cache)?;
+            let mut source = fs::File::open(source)?;
+            io::copy(&mut source, target.as_file_mut())?;
+            preserve_time(&source, target.as_file())?;
+            target
+                .persist(cache.join(filename))
+                .map_err(|error| error.error)?;
+        }
+    }
+    Ok(())
+}
+
+fn preserve_time(source: &fs::File, target: &fs::File) -> Result<()> {
+    let time = source.metadata()?.modified()?;
+    target.set_times(fs::FileTimes::new().set_modified(time))?;
+    Ok(())
+}
+
+fn read_reply(stream: &mut TcpStream) -> Result<Reply> {
+    let mut line = String::new();
+    BufReader::new(stream.take(16_384)).read_line(&mut line)?;
+    ensure!(!line.is_empty(), "代理进程已退出");
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn send_reply(stream: &mut TcpStream, value: Reply) -> Result<()> {
+    serde_json::to_writer(&mut *stream, &value)?;
+    stream.write_all(b"\n")?;
+    Ok(())
+}
+
+pub fn worker_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let address: SocketAddr = args
+        .next()
+        .context("missing address")?
+        .to_string_lossy()
+        .parse()?;
+    let token = args.next().context("missing token")?;
+    let folder = PathBuf::from(args.next().context("missing session path")?);
+    ensure!(address.ip().is_loopback(), "invalid address");
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(token.to_string_lossy().as_bytes())?;
+    let mut acknowledgment = [0];
+    stream.read_exact(&mut acknowledgment)?;
+    ensure!(acknowledgment == *b"y", "invalid acknowledgment");
+    stream.set_read_timeout(Some(TICK))?;
+    match run_worker(&mut stream, &folder) {
+        Ok(()) => send_reply(&mut stream, Reply::Stopped),
+        Err(error) => send_reply(&mut stream, Reply::Error(format!("{error:#}"))),
+    }
+}
+
+fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
+    let launch: Launch = store::read(&folder.join("launch.json"))?.context("启动参数缺失")?;
+    let executable = assets_dir()?.join(if cfg!(windows) {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    });
+    ensure!(executable.is_file(), "安装包中缺少 Mihomo 内核");
+    let mut command = Command::new(executable);
+    command
+        .args(["-d", ".", "-f", "config.yaml"])
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("CLASH_") || key.starts_with("MIHOMO_") {
+            command.env_remove(name);
+        }
+    }
+    hide_console(&mut command);
+    let mut core = Core {
+        child: command.spawn().context("无法运行 Mihomo 内核")?,
+        launch: &launch,
+    };
+    let stdout = core.child.stdout.take().context("无法读取内核状态")?;
+    let (tun_tx, tun_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("[TUN] Tun adapter listening") {
+                let _ = tun_tx.try_send(true);
+            } else if line.contains("Start TUN listening error") {
+                let _ = tun_tx.try_send(false);
+            }
+        }
+    });
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut tun_ready = launch.capture != Capture::Tun;
+    let mixed = SocketAddr::from(([127, 0, 0, 1], launch.port));
+    loop {
+        ensure!(!core.exited()?, "Mihomo 启动失败，请检查节点格式");
+        if let Ok(status) = tun_rx.try_recv() {
+            ensure!(status, "Mihomo 无法创建 TUN 网卡");
+            tun_ready = true;
+        }
+        if tun_ready
+            && request(&launch, "GET", "/version", "", TICK).is_ok()
+            && TcpStream::connect_timeout(&mixed, TICK).is_ok()
+        {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "等待 Mihomo 就绪超时");
+        if !lease_active(stream)? {
+            return Ok(());
+        }
+    }
+    let proxy = if launch.capture == Capture::System {
+        Some(sysproxy::SystemProxy::apply(&launch.journal, launch.port)?)
+    } else {
+        None
+    };
+    send_reply(stream, Reply::Ready)?;
+    let result = loop {
+        match lease_active(stream) {
+            Ok(true) if !core.exited()? => {}
+            Ok(true) => break Err(anyhow::anyhow!("Mihomo 已退出，代理已停止")),
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
+    if let Some(proxy) = proxy {
+        proxy.restore().context("系统代理恢复失败")?;
+    }
+    drop(core);
+    result
+}
+
+fn lease_active(stream: &mut TcpStream) -> Result<bool> {
+    let mut byte = [0];
+    match stream.read(&mut byte) {
+        Ok(0) => Ok(false),
+        Ok(_) => Ok(byte != *b"q"),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct Core<'a> {
+    child: Child,
+    launch: &'a Launch,
+}
+
+impl Core<'_> {
+    fn exited(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+}
+
+impl Drop for Core<'_> {
+    fn drop(&mut self) {
+        if self.exited().unwrap_or(false) {
+            return;
+        }
+        if self.launch.capture == Capture::Tun {
+            let _ = request(
+                self.launch,
+                "PATCH",
+                "/configs",
+                r#"{"tun":{"enable":false}}"#,
+                Duration::from_secs(1),
+            );
+        }
+        #[cfg(unix)]
+        {
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            for _ in 0..10 {
+                if self.exited().unwrap_or(false) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn request(
+    launch: &Launch,
+    method: &str,
+    path: &str,
+    content: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut stream = TcpStream::connect_timeout(&launch.controller, TICK)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(TICK))?;
+    write!(
+        stream,
+        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        launch.secret,
+        content.len(),
+        content
+    )?;
+    let mut response = String::new();
+    stream.take(16_384).read_to_string(&mut response)?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("内核没有返回有效数据")?;
+    ensure!(
+        headers
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|status| status.starts_with('2')),
+        "内核请求失败"
+    );
+    Ok(if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body)?
+    })
+}
+
+fn assets_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let adjacent = exe.parent().context("找不到程序目录")?;
+    #[cfg(target_os = "macos")]
+    if adjacent.ends_with("MacOS") {
+        return Ok(adjacent.join("../Resources"));
+    }
+    Ok(adjacent.to_owned())
+}
+
+fn hide_console(_command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        _command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+}
+
+fn spawn_worker(args: &[&OsStr], capture: Capture) -> Result<Option<Child>> {
+    let exe = std::env::current_exe()?;
+    if capture == Capture::Tun {
+        return elevated(&exe, args);
+    }
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut command);
+    Ok(Some(command.spawn()?))
+}
+
+#[cfg(target_os = "windows")]
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
+    let wide = |value: &OsStr| value.encode_wide().chain([0]).collect::<Vec<_>>();
+    // A Windows path cannot contain a literal quote. The session path ends in
+    // a generated directory name, so quoting keeps its trailing argument intact.
+    let mut parameters = Vec::new();
+    for argument in args {
+        if !parameters.is_empty() {
+            parameters.push(b' ' as u16);
+        }
+        parameters.push(b'"' as u16);
+        parameters.extend(argument.encode_wide());
+        parameters.push(b'"' as u16);
+    }
+    parameters.push(0);
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            wide(OsStr::new("runas")).as_ptr(),
+            wide(exe.as_os_str()).as_ptr(),
+            parameters.as_ptr(),
+            ptr::null(),
+            SW_HIDE,
+        )
+    };
+    ensure!(result as isize > 32, "TUN 未获得管理员授权");
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn runtime() -> Option<(PathBuf, PathBuf)> {
+        let dir = PathBuf::from(std::env::var_os("HOPLINE_TEST_RUNTIME")?);
+        let executable = dir.join(if cfg!(windows) {
+            "mihomo.exe"
+        } else {
+            "mihomo"
+        });
+        assert!(executable.is_file());
+        Some((dir, executable))
+    }
+
+    fn launch() -> Launch {
+        let controller = TcpListener::bind(LOOPBACK).unwrap();
+        let mixed = TcpListener::bind(LOOPBACK).unwrap();
+        Launch {
+            capture: Capture::System,
+            controller: controller.local_addr().unwrap(),
+            port: mixed.local_addr().unwrap().port(),
+            secret: Uuid::new_v4().to_string(),
+            journal: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn bundled_mihomo_accepts_all_modes() {
+        let Some((runtime, engine)) = runtime() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules");
+        fs::create_dir(&rules).unwrap();
+        for (name, _) in config::RULES {
+            let filename = format!("{name}.mrs");
+            fs::copy(runtime.join("rules").join(&filename), rules.join(&filename)).unwrap();
+        }
+        let launch = launch();
+        for capture in [Capture::System, Capture::Tun] {
+            for mode in Mode::ALL {
+                let link = if capture == Capture::Tun {
+                    "hy2://test@localhost:443"
+                } else {
+                    "vless://c5515518-ced0-4489-a2e3-6e5ffd6dc372@localhost:443?security=tls&type=ws"
+                };
+                let node = crate::links::parse(link).unwrap();
+                let cfg = config::render(
+                    &node,
+                    mode,
+                    capture,
+                    launch.controller,
+                    launch.port,
+                    &launch.secret,
+                );
+                store::write(&dir.path().join("config.yaml"), &cfg).unwrap();
+                let output = Command::new(&engine)
+                    .args(["-t", "-d", ".", "-f", "config.yaml"])
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{} / {}: {} {}",
+                    mode.label(),
+                    capture.label(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sends_http_through_local_vless_and_reloads_in_place() {
+        let Some((_, engine)) = runtime() else { return };
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = launch();
+        let uuid = "c5515518-ced0-4489-a2e3-6e5ffd6dc372";
+        let config = json!({
+            "mode":"rule","rules":["MATCH,DIRECT"],"log-level":"info",
+            "external-controller":server.controller.to_string(), "secret":server.secret,
+            "listeners":[{"name":"test-vless","type":"vless","listen":"127.0.0.1","port":server.port.to_string(),"allow-insecure":true,
+                "users":[{"username":"test","uuid":uuid}]}]
+        });
+        let mut remote = start_test_core(&engine, server_dir.path(), &server, &config);
+        let client_dir = tempfile::tempdir().unwrap();
+        let client = launch();
+        let node =
+            crate::links::parse(&format!("vless://{uuid}@127.0.0.1:{}", server.port)).unwrap();
+        let config = config::render(
+            &node,
+            Mode::Global,
+            Capture::System,
+            client.controller,
+            client.port,
+            &client.secret,
+        );
+        let mut local = start_test_core(&engine, client_dir.path(), &client, &config);
+        let origin = TcpListener::bind(LOOPBACK).unwrap();
+        let address = origin.local_addr().unwrap();
+        let origin_thread = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified",
+                )
+                .unwrap();
+        });
+        let mut proxy = TcpStream::connect(("127.0.0.1", client.port)).unwrap();
+        proxy
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            proxy,
+            "GET http://{address}/ HTTP/1.0\r\nHost: {address}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        proxy.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("verified"), "{response}");
+        origin_thread.join().unwrap();
+        let payload = json!({"payload":config.to_string()}).to_string();
+        request(
+            &client,
+            "PUT",
+            "/configs?force=true",
+            &payload,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!local.exited().unwrap());
+        assert!(!remote.exited().unwrap());
+    }
+
+    fn start_test_core<'a>(
+        engine: &Path,
+        dir: &Path,
+        launch: &'a Launch,
+        config: &Value,
+    ) -> Core<'a> {
+        store::write(&dir.join("config.yaml"), config).unwrap();
+        let child = Command::new(engine)
+            .args(["-d", ".", "-f", "config.yaml"])
+            .current_dir(dir)
+            .spawn()
+            .unwrap();
+        let mut core = Core { child, launch };
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let controller = request(launch, "GET", "/version", "", TICK);
+            let inbound =
+                TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], launch.port)), TICK);
+            if controller.is_ok() && inbound.is_ok() {
+                break;
+            }
+            assert!(!core.exited().unwrap());
+            assert!(
+                Instant::now() < end,
+                "Core failed to bind: {controller:?} {inbound:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        core
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
+    let mut shell = String::new();
+    for word in std::iter::once(exe.as_os_str()).chain(args.iter().copied()) {
+        let word = word.to_str().context("应用路径不是 UTF-8")?;
+        shell.push_str(&format!("'{}' ", word.replace('\'', "'\\''")));
+    }
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    Ok(Some(
+        Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
+    let mut command = if unsafe { libc::geteuid() } == 0 {
+        Command::new(exe)
+    } else {
+        let mut command = Command::new("pkexec");
+        command.arg(exe);
+        command
+    };
+    Ok(Some(
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("启动 TUN 需要可用的 Polkit 授权服务（pkexec）")?,
+    ))
+}

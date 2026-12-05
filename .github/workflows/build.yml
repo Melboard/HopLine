@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: ['hopline-*']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, target: windows-x64, bin: target/release/hopline.exe}
+          - {runner: windows-11-arm, target: windows-arm64, bin: target/release/hopline.exe}
+          - {runner: macos-15-intel, target: macos-x64, bin: target/release/hopline}
+          - {runner: macos-15, target: macos-arm64, bin: target/release/hopline}
+          - {runner: ubuntu-22.04, target: linux-x64, bin: target/release/hopline}
+          - {runner: ubuntu-22.04-arm, target: linux-arm64, bin: target/release/hopline}
+    env:
+      CARGO_TERM_COLOR: always
+      PYTHONUTF8: '1'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update
+      - name: Bundle Mihomo and initial rules
+        run: python scripts/package.py fetch ${{ matrix.target }}
+      - name: Validate and test
+        env:
+          HOPLINE_TEST_RUNTIME: ${{ github.workspace }}/dist/runtime
+        run: |
+          cargo +stable fmt --check
+          cargo +stable test --locked
+      - name: Build portable release
+        run: cargo +stable build --locked --release
+      - name: Package
+        shell: bash
+        run: python scripts/package.py package "${{ matrix.target }}" --binary "${{ matrix.bin }}" --tag "$RELEASE_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HopLine-${{ matrix.target }}
+          path: |
+            dist/HopLine-*.zip
+            dist/HopLine-*.dmg
+            dist/HopLine-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish once all six builds succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd release
+          sha256sum HopLine-* > SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \
+            --notes "Each package includes Mihomo, initial rule data, and upstream source links. macOS builds use ad-hoc signing."

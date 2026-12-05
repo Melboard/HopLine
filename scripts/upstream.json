@@ -1,0 +1,24 @@
+{
+  "mihomo": {
+    "version": "v1.19.34",
+    "assets": {
+      "windows-x64": ["windows-amd64-compatible", "zip", "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79"],
+      "windows-arm64": ["windows-arm64", "zip", "076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554"],
+      "macos-x64": ["darwin-amd64-compatible", "gz", "703bceaa494732fa456f47e6ac2f06bf0bc5593d4c927d5f61e10f1a31039c37"],
+      "macos-arm64": ["darwin-arm64", "gz", "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c"],
+      "linux-x64": ["linux-amd64-compatible", "gz", "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06"],
+      "linux-arm64": ["linux-arm64", "gz", "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f"]
+    }
+  },
+  "rules": {
+    "commit": "1f909239a05c9c90b69ec153dfdd20477b9aba44",
+    "source_commit": "4178770badecb1b349fbcd62c737e0d7a2079729",
+    "assets": {
+      "cn-domain": ["geosite/cn", "0b8c7c4d9773471991dd65737fdb16f3bf1baf2512c8b764d4c235318f01b7c6"],
+      "cn-ip": ["geoip/cn", "dc397cd816482fc2e294f8e882dcb7865518adab537f16ffd3a3057ce7ef3604"],
+      "gfw": ["geosite/gfw", "b902905b86829e0ad1d07395aa879e08cab1d9ae13afa8a13adc1180d36cd410"],
+      "private": ["geosite/private", "df452ab1bfb572f366f00001fa4525f16f137dc670aed2c60af0100dc397d3ec"],
+      "telegram": ["geoip/telegram", "d121af95b9aeca3d8c29b2112d5e6685b2a6716383df8ae31b5fbb3408c527b3"]
+    }
+  }
+}
