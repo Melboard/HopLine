@@ -15,16 +15,47 @@ struct Actions {
 
 impl Actions {
     fn show(&self) {
-        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        self.ctx
-            .send_viewport_cmd(ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        show_window(&self.ctx);
     }
 
     fn exit(&self) {
         self.exiting.store(true, Ordering::Relaxed);
         self.ctx.send_viewport_cmd(ViewportCommand::Close);
     }
+}
+
+pub fn show_window(ctx: &Context) {
+    #[cfg(target_os = "macos")]
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(main);
+            app.unhide(None);
+            #[allow(deprecated)] // macOS 11–13 do not provide activate().
+            app.activateIgnoringOtherApps(true);
+        }
+    });
+    ctx.send_viewport_cmd_to(
+        eframe::egui::ViewportId::ROOT,
+        ViewportCommand::Visible(true),
+    );
+    ctx.send_viewport_cmd_to(
+        eframe::egui::ViewportId::ROOT,
+        ViewportCommand::Minimized(false),
+    );
+    ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Focus);
+}
+
+pub fn hide_window(ctx: &Context) {
+    #[cfg(target_os = "macos")]
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(main).hide(None);
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    #[cfg(target_os = "macos")]
+    let _ = ctx;
 }
 
 pub struct Tray {

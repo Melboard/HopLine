@@ -2,6 +2,7 @@
 
 mod config;
 mod engine;
+mod instance;
 mod links;
 mod store;
 mod sysproxy;

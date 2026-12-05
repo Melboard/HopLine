@@ -49,15 +49,23 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn lock(path: &Path) -> Result<File> {
+pub fn try_lock(path: &Path) -> std::io::Result<Option<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error)
+            if error.kind() == ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

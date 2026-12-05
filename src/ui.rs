@@ -1,16 +1,16 @@
 use crate::{
     config::{Capture, Mode},
     engine::{Action, Backend, Event},
+    instance::Instance,
     links,
     store::{self, Settings},
-    tray::Tray,
+    tray::{self, Tray},
     update::{self, Update},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, *};
 use std::{
     collections::HashSet,
-    fs::File,
     path::PathBuf,
     sync::{OnceLock, mpsc},
     thread,
@@ -28,8 +28,17 @@ const ACCENT_INK: Color32 = Color32::from_rgb(40, 23, 17);
 const GREEN: Color32 = Color32::from_rgb(125, 210, 167);
 const ERROR: Color32 = Color32::from_rgb(250, 151, 140);
 const RADIUS: u8 = 8;
+const SEGMENT_INSET: i8 = 3;
+const SEGMENT_HEIGHT: f32 = 27.0;
+const SELECTION_STATE_RADIUS: f32 = 20.0;
 
 pub fn run() -> Result<()> {
+    let startup =
+        match store::data_dir().and_then(|dir| Instance::claim(&dir).map(|owner| (dir, owner))) {
+            Ok((dir, Some(owner))) => Ok((dir, owner)),
+            Ok((_, None)) => return Ok(()),
+            Err(error) => Err(error),
+        };
     let window = ViewportBuilder::default()
         .with_inner_size([980.0, 650.0])
         .with_min_inner_size([800.0, 530.0])
@@ -47,9 +56,9 @@ pub fn run() -> Result<()> {
     eframe::run_native(
         "HopLine",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             theme(&cc.egui_ctx);
-            let app = App::open(&cc.egui_ctx);
+            let app = startup.and_then(|(dir, owner)| App::open(&cc.egui_ctx, dir, owner));
             Ok(Box::new(WindowApp(app)))
         }),
     )
@@ -123,7 +132,7 @@ impl State {
 struct App {
     backend: Backend,
     tray: Option<Tray>,
-    _lock: File,
+    _instance: Instance,
     settings_path: PathBuf,
     settings: Settings,
     page: Page,
@@ -147,18 +156,18 @@ struct Import {
 }
 
 impl App {
-    fn open(ctx: &egui::Context) -> Result<Self> {
-        let dir = store::data_dir()?;
-        let lock =
-            store::lock(&dir.join("app.lock")).context("HopLine 已在运行，请返回已打开的窗口")?;
+    fn open(ctx: &egui::Context, dir: PathBuf, mut instance: Instance) -> Result<Self> {
         let settings_path = dir.join("settings.json");
         let settings: Settings = store::read(&settings_path)
             .context("无法读取本地节点与设置")?
             .unwrap_or_default();
+        let tray = Tray::new(ctx).ok();
+        let reopen_ctx = ctx.clone();
+        instance.listen(move || tray::show_window(&reopen_ctx))?;
         let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
-            tray: Tray::new(ctx).ok(),
-            _lock: lock,
+            tray,
+            _instance: instance,
             settings_path,
             settings,
             page: Page::Connection,
@@ -187,7 +196,7 @@ impl App {
             && ctx.input(|input| input.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            tray::hide_window(ctx);
         }
         if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
             self.update = result;
@@ -337,7 +346,7 @@ impl App {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.set_height(29.0);
+                ui.set_height(SEGMENT_HEIGHT + 2.0 * f32::from(SEGMENT_INSET));
                 ui.label(heading("接管方式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
@@ -362,8 +371,8 @@ impl App {
                 });
             });
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.set_height(29.0);
+            ui.horizontal(|ui| {
+                ui.set_height(SEGMENT_HEIGHT + 2.0 * f32::from(SEGMENT_INSET));
                 ui.label(heading("分流模式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
@@ -467,9 +476,9 @@ impl App {
         for node in &self.settings.nodes {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_height(43.0);
                     let mut marked = self.sharing.contains(&node.id);
-                    let checkbox = ui.checkbox(&mut marked, "").on_hover_text("选中以分享");
-                    if wave(ui, &checkbox).changed() {
+                    if share_checkbox(ui, &mut marked).changed() {
                         self.copied_at = None;
                         if marked {
                             self.sharing.insert(node.id.clone());
@@ -480,12 +489,15 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_sized(
                             [250.0, 20.0],
-                            Label::new(heading(clipped_name(&node.label), 14.0)).truncate(),
+                            Label::new(heading(clipped_name(&node.label), 14.0))
+                                .truncate()
+                                .halign(Align::Min),
                         );
                         ui.add_sized(
                             [250.0, 18.0],
                             Label::new(quiet(format!("{}  ·  {}", node.protocol, node.endpoint)))
-                                .truncate(),
+                                .truncate()
+                                .halign(Align::Min),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -825,31 +837,69 @@ fn import_nodes(current: &Settings, text: &str) -> Result<Settings> {
 
 fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
     ui.horizontal(|ui| {
-        ui.set_height(29.0);
+        ui.set_height(48.0);
         ui.label(heading(label, 14.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (rect, response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+            let (target, mut response) = ui.allocate_exact_size(vec2(52.0, 48.0), Sense::click());
             if response.clicked() {
                 *enabled = !*enabled;
+                response.mark_changed();
             }
             response
                 .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *enabled, label));
             let fraction = ui.ctx().animate_bool(response.id, *enabled);
-            let fill = CONTROL.lerp_to_gamma(ACCENT, fraction);
-            let fill = if response.hovered() || response.has_focus() {
-                fill.lerp_to_gamma(TEXT, 0.12)
-            } else {
-                fill
-            };
-            ui.painter().rect_filled(rect, RADIUS, fill);
-            let left = rect.left() + 11.0;
-            let right = rect.right() - 11.0;
-            let center = pos2(egui::lerp(left..=right, fraction), rect.center().y);
+            let (track, thumb, radius) =
+                switch_geometry(target, fraction, response.is_pointer_button_down_on());
             ui.painter()
-                .circle_filled(center, 6.0, MUTED.lerp_to_gamma(ACCENT_INK, fraction));
-            wave(ui, &response).on_hover_text(if *enabled { "开启" } else { "关闭" });
+                .rect_filled(track, 16, CONTROL.lerp_to_gamma(ACCENT, fraction));
+            selection_ripple(ui, &response, thumb);
+            ui.painter()
+                .circle_filled(thumb, radius, MUTED.lerp_to_gamma(ACCENT_INK, fraction));
+            response.on_hover_text(if *enabled { "开启" } else { "关闭" });
         });
     });
+}
+
+fn switch_geometry(target: Rect, fraction: f32, pressed: bool) -> (Rect, Pos2, f32) {
+    let track = Rect::from_center_size(target.center(), vec2(52.0, 32.0));
+    let thumb = pos2(
+        egui::lerp((track.left() + 16.0)..=(track.right() - 16.0), fraction),
+        track.center().y,
+    );
+    let radius = if pressed {
+        14.0
+    } else {
+        egui::lerp(8.0..=12.0, fraction)
+    };
+    (track, thumb, radius)
+}
+
+fn share_checkbox(ui: &mut Ui, checked: &mut bool) -> Response {
+    let (target, mut response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *checked, "选中以分享"));
+    let center = target.center();
+    selection_ripple(ui, &response, center);
+    ui.painter().rect_filled(
+        Rect::from_center_size(center, Vec2::splat(18.0)),
+        4,
+        if *checked { ACCENT } else { CONTROL },
+    );
+    if *checked {
+        ui.painter().add(Shape::line(
+            vec![
+                center + vec2(-4.0, 0.0),
+                center + vec2(-1.0, 3.0),
+                center + vec2(5.0, -3.0),
+            ],
+            Stroke::new(1.8_f32, ACCENT_INK),
+        ));
+    }
+    response.on_hover_text("选中以分享")
 }
 
 fn clipped_name(label: &str) -> String {
@@ -889,7 +939,12 @@ fn theme(ctx: &egui::Context) {
     style.visuals.window_corner_radius = CornerRadius::same(RADIUS);
     style.visuals.menu_corner_radius = CornerRadius::same(RADIUS);
     style.visuals.window_shadow = egui::epaint::Shadow::NONE;
-    style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    style.visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 2,
+        color: Color32::from_black_alpha(148),
+    };
     style.visuals.text_edit_bg_color = Some(BG);
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.30);
@@ -983,7 +1038,7 @@ fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
         } else {
             Color32::TRANSPARENT
         },
-        vec2(55.0, 27.0),
+        vec2(55.0, SEGMENT_HEIGHT),
         enabled,
     )
 }
@@ -991,8 +1046,9 @@ fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
 fn segment_group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(BG)
-        .corner_radius(RADIUS)
-        .inner_margin(3)
+        // The inner and outer corner arcs share a center.
+        .corner_radius(RADIUS + SEGMENT_INSET as u8)
+        .inner_margin(SEGMENT_INSET)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal(body);
@@ -1018,6 +1074,41 @@ fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled:
 }
 
 fn wave(ui: &Ui, response: &Response) -> Response {
+    ripple(ui, response, |origin, progress, tint| {
+        let rect = response.rect;
+        let reach = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ]
+        .into_iter()
+        .map(|corner| origin.distance(corner))
+        .fold(0.0, f32::max);
+        let points = clipped_disk(rect, origin, reach * progress);
+        if points.len() >= 3 {
+            ui.painter_at(rect)
+                .add(Shape::convex_polygon(points, tint, Stroke::NONE));
+        }
+    });
+    response.clone()
+}
+
+fn selection_ripple(ui: &Ui, response: &Response, center: Pos2) {
+    if response.hovered() || response.has_focus() {
+        ui.painter().circle_filled(
+            center,
+            SELECTION_STATE_RADIUS,
+            Color32::from_white_alpha(14),
+        );
+    }
+    ripple(ui, response, |_, progress, tint| {
+        ui.painter()
+            .circle_filled(center, SELECTION_STATE_RADIUS * progress, tint);
+    });
+}
+
+fn ripple(ui: &Ui, response: &Response, paint: impl FnOnce(Pos2, f32, Color32)) {
     let id = response.id.with("ripple");
     let now = ui.input(|input| input.time);
     let pressed =
@@ -1031,53 +1122,68 @@ fn wave(ui: &Ui, response: &Response) -> Response {
         ui.data_mut(|data| data.insert_temp(id, (now, origin)));
     }
     if let Some((started, origin)) = ui.data(|data| data.get_temp::<(f64, Pos2)>(id)) {
-        let t = ((now - started) / 0.52) as f32;
+        let t = ((now - started) / 0.42) as f32;
         if t < 1.0 {
             if t > 0.0 {
-                let tint = Color32::from_white_alpha((42.0 * (1.0 - t)) as u8);
-                let rect = response.rect;
-                let points = ripple_points(rect, origin, rect.size().length() * t.sqrt());
-                ui.painter_at(rect)
-                    .add(Shape::convex_polygon(points, tint, Stroke::NONE));
+                let progress = 1.0 - (1.0 - t).powi(3);
+                let tint = Color32::from_white_alpha((40.0 * (1.0 - t)) as u8);
+                paint(origin, progress, tint);
             }
             ui.ctx().request_repaint();
         } else {
             ui.data_mut(|data| data.remove::<(f64, Pos2)>(id));
         }
     }
-    response.clone()
 }
 
-fn ripple_points(rect: Rect, origin: Pos2, radius: f32) -> Vec<Pos2> {
-    let rounding = f32::from(RADIUS).min(rect.width().min(rect.height()) * 0.5);
-    let inner = rect.shrink(rounding);
-    let inside = |point: Pos2| (point - inner.clamp(point)).length_sq() <= rounding * rounding;
-    let origin = if inside(origin) {
-        origin
-    } else {
-        inner.clamp(origin)
-    };
-    // Follow a disk from the press point, clipping its perimeter to the
-    // same rounded rectangle painted for the control.
-    (0..80)
-        .map(|step| {
-            let angle = step as f32 * std::f32::consts::TAU / 80.0;
-            let offset = vec2(angle.cos(), angle.sin()) * radius;
-            if inside(origin + offset) {
-                return origin + offset;
+fn clipped_disk(rect: Rect, origin: Pos2, radius: f32) -> Vec<Pos2> {
+    use egui::epaint::{CornerRadiusF32, tessellator::path};
+    let mut outline = Vec::new();
+    path::rounded_rectangle(
+        &mut outline,
+        rect,
+        CornerRadiusF32::from(CornerRadius::same(RADIUS)),
+    );
+    if outline
+        .iter()
+        .all(|&point| point.distance_sq(origin) <= radius * radius)
+    {
+        return outline;
+    }
+    let mut disk = Vec::with_capacity(128);
+    for quadrant in 0..4 {
+        path::add_circle_quadrant(&mut disk, origin, radius, quadrant as f32);
+        disk.pop(); // The next quadrant supplies this endpoint.
+    }
+    let mut clipped = Vec::with_capacity(128);
+    for (&from, &to) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+        let Some(&last) = disk.last() else { break };
+        let edge = to - from;
+        let distance = |point: Pos2| edge.x * (point.y - from.y) - edge.y * (point.x - from.x);
+        let mut previous = last;
+        let mut before = distance(last);
+        clipped.clear();
+        for &point in &disk {
+            let after = distance(point);
+            if (before < 0.0) != (after < 0.0) {
+                clipped.push(previous + (point - previous) * (before / (before - after)));
             }
-            let (mut lo, mut hi) = (0.0, 1.0);
-            for _ in 0..11 {
-                let middle = (lo + hi) * 0.5;
-                if inside(origin + offset * middle) {
-                    lo = middle;
-                } else {
-                    hi = middle;
-                }
+            if after >= 0.0 {
+                clipped.push(point);
             }
-            origin + offset * lo
-        })
-        .collect()
+            (previous, before) = (point, after);
+        }
+        std::mem::swap(&mut disk, &mut clipped);
+    }
+    disk.dedup_by(|left, right| left.distance_sq(*right) < 0.0001);
+    if disk
+        .first()
+        .zip(disk.last())
+        .is_some_and(|(first, last)| first.distance_sq(*last) < 0.0001)
+    {
+        disk.pop();
+    }
+    disk
 }
 
 #[cfg(test)]
@@ -1090,9 +1196,35 @@ mod tests {
         let rounding = f32::from(RADIUS);
         let inner = rect.shrink(rounding);
         for origin in [rect.center(), rect.left_top(), rect.right_bottom()] {
-            for point in ripple_points(rect, origin, 200.0) {
-                assert!(point.distance_sq(inner.clamp(point)) <= rounding * rounding + 0.001);
+            for radius in [3.0, 12.0, 36.0, 200.0] {
+                for point in clipped_disk(rect, origin, radius) {
+                    assert!(point.distance_sq(inner.clamp(point)) <= rounding * rounding + 0.01);
+                    assert!(point.distance_sq(origin) <= radius * radius + 0.01);
+                }
             }
         }
+    }
+
+    #[test]
+    fn ripple_retains_its_circular_radius_away_from_edges() {
+        let rect = Rect::from_center_size(Pos2::ZERO, vec2(120.0, 32.0));
+        let points = clipped_disk(rect, Pos2::ZERO, 10.0);
+        assert!(points.len() >= 32);
+        assert!(
+            points
+                .iter()
+                .all(|point| (point.distance(Pos2::ZERO) - 10.0).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn switch_handle_and_state_layer_share_the_same_center() {
+        let target = Rect::from_min_size(Pos2::ZERO, vec2(52.0, 48.0));
+        let (track, off, off_radius) = switch_geometry(target, 0.0, false);
+        let (_, on, on_radius) = switch_geometry(target, 1.0, false);
+        assert_eq!(track.size(), vec2(52.0, 32.0));
+        assert_eq!(off, pos2(16.0, 24.0));
+        assert_eq!(on, pos2(36.0, 24.0));
+        assert_eq!((off_radius, on_radius), (8.0, 12.0));
     }
 }
