@@ -9,53 +9,108 @@ pub const APP_ICON: &[u8] = include_bytes!("../assets/icon.rgba");
 
 #[derive(Clone)]
 struct Actions {
-    ctx: Context,
+    window: MainWindow,
     exiting: Arc<AtomicBool>,
 }
 
 impl Actions {
     fn show(&self) {
-        show_window(&self.ctx);
+        self.window.show();
     }
 
     fn exit(&self) {
         self.exiting.store(true, Ordering::Relaxed);
-        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+        self.window.restore_native(false);
+        self.window
+            .ctx
+            .send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 }
 
-pub fn show_window(ctx: &Context) {
-    #[cfg(target_os = "macos")]
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        if let Some(main) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(main);
-            app.unhide(None);
-            #[allow(deprecated)] // macOS 11–13 do not provide activate().
-            app.activateIgnoringOtherApps(true);
-        }
-    });
-    ctx.send_viewport_cmd_to(
-        eframe::egui::ViewportId::ROOT,
-        ViewportCommand::Visible(true),
-    );
-    ctx.send_viewport_cmd_to(
-        eframe::egui::ViewportId::ROOT,
-        ViewportCommand::Minimized(false),
-    );
-    ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Focus);
+#[derive(Clone)]
+pub struct MainWindow {
+    ctx: Context,
+    #[cfg(windows)]
+    hwnd: Option<std::num::NonZeroIsize>,
 }
 
-pub fn hide_window(ctx: &Context) {
-    #[cfg(target_os = "macos")]
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        if let Some(main) = objc2::MainThreadMarker::new() {
-            objc2_app_kit::NSApplication::sharedApplication(main).hide(None);
+impl MainWindow {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Win32(window) => Some(window.hwnd),
+                    _ => None,
+                })
+        };
+        Self {
+            ctx: cc.egui_ctx.clone(),
+            #[cfg(windows)]
+            hwnd,
         }
-    });
-    #[cfg(not(target_os = "macos"))]
-    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-    #[cfg(target_os = "macos")]
-    let _ = ctx;
+    }
+
+    pub fn show(&self) {
+        self.restore_native(true);
+        use eframe::egui::ViewportId;
+        self.ctx
+            .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+        self.ctx
+            .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+        self.ctx
+            .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    }
+
+    fn restore_native(&self, _focus: bool) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync,
+            };
+            let hwnd = hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            // A hidden native window cannot process egui's repaint-driven commands.
+            unsafe {
+                ShowWindowAsync(
+                    hwnd,
+                    if _focus {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+                if _focus {
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(main) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(main);
+                if _focus {
+                    app.unhide(None);
+                    #[allow(deprecated)] // macOS 11–13 do not provide activate().
+                    app.activateIgnoringOtherApps(true);
+                } else {
+                    app.unhideWithoutActivation();
+                }
+            }
+        });
+    }
+
+    pub fn hide(&self) {
+        #[cfg(target_os = "macos")]
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            if let Some(main) = objc2::MainThreadMarker::new() {
+                objc2_app_kit::NSApplication::sharedApplication(main).hide(None);
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
 }
 
 pub struct Tray {
@@ -64,9 +119,9 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(ctx: &Context) -> Result<Self> {
+    pub fn new(window: MainWindow) -> Result<Self> {
         let actions = Actions {
-            ctx: ctx.clone(),
+            window,
             exiting: Arc::new(AtomicBool::new(false)),
         };
         let native = platform::register(&actions)?;

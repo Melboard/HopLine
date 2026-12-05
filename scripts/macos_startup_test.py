@@ -8,6 +8,36 @@ import tempfile
 import time
 
 
+APP_PROBE = """+import AppKit
+import CoreGraphics
+
+let pid = pid_t(CommandLine.arguments[2])!
+if CommandLine.arguments[1] == "hide" {
+    exit(NSRunningApplication(processIdentifier: pid)?.hide() == true ? 0 : 1)
+}
+let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
+    as? [[String: Any]] ?? []
+let visible = windows.contains { window in
+    guard window[kCGWindowOwnerPID as String] as? Int == Int(pid),
+          window[kCGWindowLayer as String] as? Int == 0,
+          let bounds = window[kCGWindowBounds as String] as? [String: Any]
+    else { return false }
+    return (bounds["Width"] as? Double ?? 0) >= 600 && (bounds["Height"] as? Double ?? 0) >= 400
+}
+exit(visible ? 0 : 1)
+"""
+
+
+def wait_for_window(probe, process, visible):
+    deadline = time.monotonic() + 12
+    while process.poll() is None and time.monotonic() < deadline:
+        result = subprocess.run([probe, "visible", str(process.pid)], check=False, timeout=5)
+        if (result.returncode == 0) == visible:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Expected HopLine window visibility to be {visible}")
+
+
 def main():
     images = list(Path("dist").glob("HopLine-*-macos-*.dmg"))
     if len(images) != 1:
@@ -19,6 +49,10 @@ def main():
         home = root / "home"
         mount.mkdir()
         home.mkdir()
+        source = root / "app_probe.swift"
+        probe = root / "app-probe"
+        source.write_text(APP_PROBE, encoding="utf-8")
+        subprocess.run(["swiftc", str(source), "-o", str(probe)], check=True)
         subprocess.run(
             ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(images[0])],
             check=True,
@@ -38,14 +72,17 @@ def main():
                     else:
                         raise RuntimeError("HopLine did not initialize its main application")
 
+                    wait_for_window(probe, primary, visible=True)
+                    subprocess.run([probe, "hide", str(primary.pid)], check=True, timeout=5)
+                    wait_for_window(probe, primary, visible=False)
                     original = json.loads(endpoints[0].read_text())
                     second = subprocess.run([executable], env=env, capture_output=True, text=True, timeout=8)
                     if second.returncode != 0 or "os error 35" in second.stderr:
                         raise RuntimeError(f"Second launch did not reopen HopLine: {second.stderr}")
-                    time.sleep(0.4)
-                    if primary.poll() is not None or json.loads(endpoints[0].read_text()) != original:
+                    wait_for_window(probe, primary, visible=True)
+                    if json.loads(endpoints[0].read_text()) != original:
                         raise RuntimeError("Second launch replaced or stopped the original HopLine")
-                    print("Signed DMG: first launch initialized; second launch reactivated the original instance")
+                    print("Signed DMG: first launch displayed a window; second launch restored the hidden window")
                 except Exception:
                     log.seek(0)
                     print(log.read())

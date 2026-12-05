@@ -4,7 +4,7 @@ use crate::{
     instance::Instance,
     links,
     store::{self, Settings},
-    tray::{self, Tray},
+    tray::{MainWindow, Tray},
     update::{self, Update},
 };
 use anyhow::{Context, Result, ensure};
@@ -58,7 +58,7 @@ pub fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
-            let app = startup.and_then(|(dir, owner)| App::open(&cc.egui_ctx, dir, owner));
+            let app = startup.and_then(|(dir, owner)| App::open(cc, dir, owner));
             Ok(Box::new(WindowApp(app)))
         }),
     )
@@ -132,6 +132,7 @@ impl State {
 struct App {
     backend: Backend,
     tray: Option<Tray>,
+    window: MainWindow,
     _instance: Instance,
     settings_path: PathBuf,
     settings: Settings,
@@ -156,17 +157,24 @@ struct Import {
 }
 
 impl App {
-    fn open(ctx: &egui::Context, dir: PathBuf, mut instance: Instance) -> Result<Self> {
+    fn open(
+        cc: &eframe::CreationContext<'_>,
+        dir: PathBuf,
+        mut instance: Instance,
+    ) -> Result<Self> {
+        let ctx = &cc.egui_ctx;
         let settings_path = dir.join("settings.json");
         let settings: Settings = store::read(&settings_path)
             .context("无法读取本地节点与设置")?
             .unwrap_or_default();
-        let tray = Tray::new(ctx).ok();
-        let reopen_ctx = ctx.clone();
-        instance.listen(move || tray::show_window(&reopen_ctx))?;
+        let window = MainWindow::new(cc);
+        let tray = Tray::new(window.clone()).ok();
+        let reopen = window.clone();
+        instance.listen(move || reopen.show())?;
         let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
             tray,
+            window,
             _instance: instance,
             settings_path,
             settings,
@@ -196,7 +204,7 @@ impl App {
             && ctx.input(|input| input.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            tray::hide_window(ctx);
+            self.window.hide();
         }
         if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
             self.update = result;
