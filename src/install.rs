@@ -1,4 +1,7 @@
-use crate::{store, update::{self, Update}};
+use crate::{
+    store,
+    update::{self, Update},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,8 +20,16 @@ const PLAN: &str = "install.json";
 const READY: &str = "ready";
 const DONE: &str = "done";
 const FAILURE: &str = "update-error.json";
-const PORTABLE_EXE: &str = if cfg!(windows) { "HopLine.exe" } else { "HopLine" };
-const CORE: &str = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
+const PORTABLE_EXE: &str = if cfg!(windows) {
+    "HopLine.exe"
+} else {
+    "HopLine"
+};
+const CORE: &str = if cfg!(windows) {
+    "mihomo.exe"
+} else {
+    "mihomo"
+};
 
 #[derive(Deserialize, Serialize)]
 struct Plan {
@@ -38,12 +49,21 @@ pub fn prepare(update: &Update, root: &Path, proxy: Option<u16>) -> Result<()> {
         .context("安装位置不可写，请将 HopLine 放到当前账户可写的目录")?;
     let updates = root.join("updates");
     fs::create_dir_all(&updates)?;
-    let attempt = tempfile::Builder::new().prefix("restart-").tempdir_in(&updates)?;
-    let package = update::download(update, attempt.path(), proxy).context("下载或校验更新包失败")?;
+    let attempt = tempfile::Builder::new()
+        .prefix("restart-")
+        .tempdir_in(&updates)?;
+    let package =
+        update::download(update, attempt.path(), proxy).context("下载或校验更新包失败")?;
     let incoming = stage.path().join("incoming");
     let files = unpack(package.path(), &incoming, &exe)?;
     drop(package);
-    let plan = Plan { exe, target, stage: stage.path().to_owned(), files, parent: std::process::id() };
+    let plan = Plan {
+        exe,
+        target,
+        stage: stage.path().to_owned(),
+        files,
+        parent: std::process::id(),
+    };
     let helper = attempt.path().join(PORTABLE_EXE);
     fs::copy(&plan.exe, &helper).context("无法准备更新进程")?;
     store::write(&attempt.path().join(PLAN), &plan)?;
@@ -62,15 +82,24 @@ pub fn prepare(update: &Update, root: &Path, proxy: Option<u16>) -> Result<()> {
 fn install_location(exe: &Path) -> Result<(PathBuf, PathBuf)> {
     let folder = exe.parent().context("找不到程序目录")?;
     if cfg!(target_os = "macos") {
-        let bundle = folder.parent().and_then(Path::parent).context("请从已安装的 HopLine.app 打开应用")?;
+        let bundle = folder
+            .parent()
+            .and_then(Path::parent)
+            .context("请从已安装的 HopLine.app 打开应用")?;
         ensure!(
             bundle.extension() == Some(OsStr::new("app"))
                 && exe == bundle.join("Contents/MacOS/HopLine"),
             "请从已安装的 HopLine.app 打开应用"
         );
-        Ok((bundle.to_owned(), bundle.parent().context("找不到安装目录")?.to_owned()))
+        Ok((
+            bundle.to_owned(),
+            bundle.parent().context("找不到安装目录")?.to_owned(),
+        ))
     } else {
-        ensure!(folder.join(CORE).is_file(), "请从解压后的 HopLine 安装目录启动应用");
+        ensure!(
+            folder.join(CORE).is_file(),
+            "请从解压后的 HopLine 安装目录启动应用"
+        );
         Ok((folder.to_owned(), folder.to_owned()))
     }
 }
@@ -79,7 +108,10 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
     let root = store::data_dir()?;
     ensure!(valid_attempt(&root, &attempt), "无效的更新目录");
     let plan: Plan = store::read(&attempt.join(PLAN))?.context("更新计划缺失")?;
-    let mut replacement = Replacement { plan: &plan, moved: Vec::new() };
+    let mut replacement = Replacement {
+        plan: &plan,
+        moved: Vec::new(),
+    };
     // Keep normal launches out until the replacement passes its startup check.
     let launch_lock = wait_for_lock(&root.join("update.lock"))?;
     let result = (|| {
@@ -95,7 +127,10 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
         if !replacement.moved.is_empty() {
             let lock = wait_for_lock(&root.join("app.lock"))?;
             if let Err(rollback) = replacement.rollback() {
-                let message = format!("{message}\n恢复失败。{rollback:#}\n旧版本备份位于 {}", plan.stage.display());
+                let message = format!(
+                    "{message}\n恢复失败。{rollback:#}\n旧版本备份位于 {}",
+                    plan.stage.display()
+                );
                 store::write(&root.join(FAILURE), &message)?;
                 bail!("{message}");
             }
@@ -185,7 +220,10 @@ fn launch_updated(plan: &Plan, attempt: &Path) -> Result<()> {
 
 fn valid_attempt(root: &Path, path: &Path) -> bool {
     path.parent() == Some(root.join("updates").as_path())
-        && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("restart-"))
+        && path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("restart-"))
         && path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
@@ -239,7 +277,10 @@ fn clean_helper(attempt: &Path) -> bool {
 
 fn command(exe: &Path) -> Command {
     let mut command = Command::new(exe);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -274,7 +315,9 @@ impl Replacement<'_> {
                 let rules = plan.target.join("rules");
                 match rules.symlink_metadata() {
                     Ok(meta) => ensure!(regular_directory(&meta), "规则目录不是普通文件夹"),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&rules)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&rules)?
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -287,10 +330,7 @@ impl Replacement<'_> {
     fn replace(&mut self, incoming: &Path, target: &Path, backup: PathBuf) -> Result<()> {
         let backup = match target.symlink_metadata() {
             Ok(meta) => {
-                ensure!(
-                    meta.is_file(),
-                    "无法安全替换 {}", target.display()
-                );
+                ensure!(meta.is_file(), "无法安全替换 {}", target.display());
                 if fs::hard_link(target, &backup).is_err() {
                     fs::copy(target, &backup)?;
                 }
@@ -313,7 +353,8 @@ impl Replacement<'_> {
             let result = match backup {
                 Some(backup) => fs::rename(backup, &target),
                 None => fs::remove_file(&target),
-            }.map_err(anyhow::Error::from);
+            }
+            .map_err(anyhow::Error::from);
             if let Err(error) = result {
                 errors.push(format!("{}: {error}", target.display()));
             }
@@ -327,7 +368,9 @@ impl Replacement<'_> {
 fn swap_bundles(a: &Path, b: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     ensure!(
-        [a, b].into_iter().all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir())),
+        [a, b]
+            .into_iter()
+            .all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir())),
         "无法交换应用，安装目录已移动"
     );
     let a = CString::new(a.as_os_str().as_bytes())?;
@@ -342,7 +385,8 @@ fn regular_directory(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+        if meta.file_attributes() & 0x400 != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT
             return false;
         }
     }
@@ -353,7 +397,11 @@ fn regular_directory(meta: &fs::Metadata) -> bool {
 fn unpack(package: &Path, incoming: &Path, _exe: &Path) -> Result<Vec<PathBuf>> {
     use std::process::Output;
     fn checked(output: Output, context: &str) -> Result<()> {
-        ensure!(output.status.success(), "{context}。{}", String::from_utf8_lossy(&output.stderr).trim());
+        ensure!(
+            output.status.success(),
+            "{context}。{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
         Ok(())
     }
     let mount = tempfile::tempdir_in(incoming.parent().context("找不到暂存目录")?)?;
@@ -361,31 +409,54 @@ fn unpack(package: &Path, incoming: &Path, _exe: &Path) -> Result<Vec<PathBuf>> 
     // attempt to remove contents while an image is still mounted.
     let mount = mount.keep();
     let attached = Command::new("/usr/bin/hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
-        .arg(&mount).arg(package).output()?;
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-mountpoint",
+        ])
+        .arg(&mount)
+        .arg(package)
+        .output()?;
     if let Err(error) = checked(attached, "无法挂载更新磁盘映像") {
         let _ = fs::remove_dir(&mount);
         return Err(error);
     }
     let copied = (|| {
         let bundle = mount.join("HopLine.app");
-        ensure!(bundle.join("Contents/MacOS/HopLine").is_file(), "更新包中缺少 HopLine.app");
+        ensure!(
+            bundle.join("Contents/MacOS/HopLine").is_file(),
+            "更新包中缺少 HopLine.app"
+        );
         checked(
-            Command::new("/usr/bin/ditto").arg(bundle).arg(incoming).output()?,
+            Command::new("/usr/bin/ditto")
+                .arg(bundle)
+                .arg(incoming)
+                .output()?,
             "无法复制新版应用",
         )
     })();
-    let unmounted = Command::new("/usr/bin/hdiutil").args(["detach"]).arg(&mount).output()?;
+    let unmounted = Command::new("/usr/bin/hdiutil")
+        .args(["detach"])
+        .arg(&mount)
+        .output()?;
     if !unmounted.status.success() {
         checked(
-            Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&mount).output()?,
+            Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-force"])
+                .arg(&mount)
+                .output()?,
             "无法卸载更新磁盘映像",
         )?;
     }
     let _ = fs::remove_dir(&mount);
     copied?;
     checked(
-        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(incoming).output()?,
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(incoming)
+            .output()?,
         "新版应用签名校验失败",
     )?;
     Ok(Vec::new())
@@ -404,8 +475,12 @@ fn unpack(package: &Path, incoming: &Path, exe: &Path) -> Result<Vec<PathBuf>> {
         .spawn()
         .context("无法读取更新包")?;
     let mut entries = String::new();
-    listing.stdout.take().context("无法读取更新包目录")?
-        .take(32 * 1024).read_to_string(&mut entries)?;
+    listing
+        .stdout
+        .take()
+        .context("无法读取更新包目录")?
+        .take(32 * 1024)
+        .read_to_string(&mut entries)?;
     if entries.len() == 32 * 1024 {
         let _ = listing.kill();
         let _ = listing.wait();
@@ -424,8 +499,12 @@ fn unpack(package: &Path, incoming: &Path, exe: &Path) -> Result<Vec<PathBuf>> {
         (CORE.to_owned(), PathBuf::from(CORE), true),
     ];
     for name in [
-        "HopLine-LICENSE.txt", "Mihomo-LICENSE.txt", "MetaCubeX-Rules-LICENSE.txt",
-        "JetBrainsMono-OFL.txt", "NotoSansSC-OFL.txt", "SOURCES.txt",
+        "HopLine-LICENSE.txt",
+        "Mihomo-LICENSE.txt",
+        "MetaCubeX-Rules-LICENSE.txt",
+        "JetBrainsMono-OFL.txt",
+        "NotoSansSC-OFL.txt",
+        "SOURCES.txt",
     ] {
         members.push((name.into(), name.into(), false));
     }
@@ -444,7 +523,10 @@ fn unpack(package: &Path, incoming: &Path, exe: &Path) -> Result<Vec<PathBuf>> {
         }
         let output = incoming.join(&relative);
         fs::create_dir_all(output.parent().context("更新包路径无效")?)?;
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)?;
         let mut reader = archive_command()?
             .arg("-xOf")
             .arg(package)
@@ -464,7 +546,11 @@ fn unpack(package: &Path, incoming: &Path, exe: &Path) -> Result<Vec<PathBuf>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
+            file.set_permissions(fs::Permissions::from_mode(if executable {
+                0o755
+            } else {
+                0o644
+            }))?;
         }
         files.push(relative);
     }
@@ -501,8 +587,16 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(if cfg!(target_os = "macos") { "HopLine.app" } else { "HopLine" });
-        let exe = target.join(if cfg!(target_os = "macos") { "Contents/MacOS/HopLine" } else { PORTABLE_EXE });
+        let target = dir.path().join(if cfg!(target_os = "macos") {
+            "HopLine.app"
+        } else {
+            "HopLine"
+        });
+        let exe = target.join(if cfg!(target_os = "macos") {
+            "Contents/MacOS/HopLine"
+        } else {
+            PORTABLE_EXE
+        });
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"previous binary").unwrap();
         let other = target.join("user-file");
@@ -517,7 +611,10 @@ mod tests {
             files,
             parent: std::process::id(),
         };
-        let mut transaction = Replacement { plan: &plan, moved: Vec::new() };
+        let mut transaction = Replacement {
+            plan: &plan,
+            moved: Vec::new(),
+        };
         transaction.apply().unwrap();
         assert!(fs::metadata(&exe).unwrap().len() > 16);
         if !cfg!(target_os = "macos") {

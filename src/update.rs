@@ -123,7 +123,11 @@ fn digest(asset: &Asset) -> Result<&str> {
     Ok(value)
 }
 
-pub fn download(update: &Update, folder: &Path, proxy: Option<u16>) -> Result<tempfile::NamedTempFile> {
+pub fn download(
+    update: &Update,
+    folder: &Path,
+    proxy: Option<u16>,
+) -> Result<tempfile::NamedTempFile> {
     let asset = &update.asset;
     let expected = digest(asset)?;
     let agent = client(proxy, Duration::from_secs(180))?;
@@ -133,7 +137,11 @@ pub fn download(update: &Update, folder: &Path, proxy: Option<u16>) -> Result<te
         .call()?;
     let mut reading = response.body_mut().as_reader().take(asset.size + 1);
     let mut file = tempfile::Builder::new()
-        .suffix(if cfg!(target_os = "macos") { ".dmg" } else { ".package" })
+        .suffix(if cfg!(target_os = "macos") {
+            ".dmg"
+        } else {
+            ".package"
+        })
         .tempfile_in(folder)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];

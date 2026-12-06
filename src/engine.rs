@@ -254,9 +254,11 @@ impl Session {
                             return Ok(stream);
                         }
                     }
-                    Err(error) if matches!(
-                        error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
                     Err(error) => return Err(error).context("无法接收代理进程连接"),
                 }
                 if let Some(child) = &mut approval
@@ -718,7 +720,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let token = *b"0123456789abcdef0123456789abcdef";
         let mut worker = TcpStream::connect(address).unwrap();
-        worker.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        worker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let (stream, _) = listener.accept().unwrap();
         // Reproduce the flags inherited from a nonblocking listener on macOS.
         stream.set_nonblocking(true).unwrap();

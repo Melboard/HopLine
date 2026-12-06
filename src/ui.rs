@@ -72,7 +72,11 @@ impl Palette {
     }
 
     fn for_ui(ui: &Ui) -> Self {
-        Self::for_theme(if ui.visuals().dark_mode { Theme::Dark } else { Theme::Light })
+        Self::for_theme(if ui.visuals().dark_mode {
+            Theme::Dark
+        } else {
+            Theme::Light
+        })
     }
 }
 
@@ -86,10 +90,10 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
         let _guard = install::launch_guard(&dir, update_attempt.as_deref())?;
         Instance::claim(&dir).map(|owner| (dir, owner))
     }) {
-            Ok((dir, Some(owner))) => Ok((dir, owner)),
-            Ok((_, None)) => return Ok(()),
-            Err(error) => Err(error),
-        };
+        Ok((dir, Some(owner))) => Ok((dir, owner)),
+        Ok((_, None)) => return Ok(()),
+        Err(error) => Err(error),
+    };
     let window = ViewportBuilder::default()
         .with_inner_size([980.0, 650.0])
         .with_min_inner_size([800.0, 530.0])
@@ -110,7 +114,10 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
             let app = startup.and_then(|(dir, owner)| App::open(cc, dir, owner));
-            Ok(Box::new(WindowApp { app, ready: update_attempt }))
+            Ok(Box::new(WindowApp {
+                app,
+                ready: update_attempt,
+            }))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
@@ -128,7 +135,9 @@ impl eframe::App for WindowApp {
             Ok(app) => {
                 app.show(ctx);
                 // A first frame has completed by the next egui pass.
-                if ctx.cumulative_frame_nr() > 0 && let Some(attempt) = self.ready.take() {
+                if ctx.cumulative_frame_nr() > 0
+                    && let Some(attempt) = self.ready.take()
+                {
                     let root = app.settings_path.parent().expect("settings directory");
                     match install::report_ready(root, &attempt) {
                         Ok(()) => install::clean_helpers(root, Some(attempt)),
@@ -350,10 +359,16 @@ impl App {
             let selected = self.page == page;
             let response = flat_button(
                 ui,
-                RichText::new(label)
-                    .size(13.0)
-                    .color(if selected { palette.text } else { palette.muted }),
-                if selected { palette.control } else { palette.sidebar },
+                RichText::new(label).size(13.0).color(if selected {
+                    palette.text
+                } else {
+                    palette.muted
+                }),
+                if selected {
+                    palette.control
+                } else {
+                    palette.sidebar
+                },
                 vec2(ui.available_width(), 34.0),
                 true,
             );
@@ -772,10 +787,7 @@ impl App {
                                         .margin(Margin::same(12))
                                         .frame(false)
                                         .char_limit(links::MAX_SHARE_BYTES)
-                                        .hint_text(
-                                            RichText::new("此处填写节点")
-                                                .weak(),
-                                        )
+                                        .hint_text(RichText::new("此处填写节点").weak())
                                         .hint_text_font(TextStyle::Body)
                                         .font(TextStyle::Monospace),
                                 )
@@ -929,11 +941,17 @@ fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
             let fraction = ui.ctx().animate_bool(response.id, *enabled);
             let (track, thumb, radius) =
                 switch_geometry(target, fraction, response.is_pointer_button_down_on());
-            ui.painter()
-                .rect_filled(track, 16, palette.control.lerp_to_gamma(palette.accent_fill, fraction));
+            ui.painter().rect_filled(
+                track,
+                16,
+                palette.control.lerp_to_gamma(palette.accent_fill, fraction),
+            );
             selection_ripple(ui, &response, thumb);
-            ui.painter()
-                .circle_filled(thumb, radius, palette.muted.lerp_to_gamma(palette.accent_ink, fraction));
+            ui.painter().circle_filled(
+                thumb,
+                radius,
+                palette.muted.lerp_to_gamma(palette.accent_ink, fraction),
+            );
             response.on_hover_text(if *enabled { "开启" } else { "关闭" });
         });
     });
@@ -967,7 +985,11 @@ fn share_checkbox(ui: &mut Ui, checked: &mut bool) -> Response {
     ui.painter().rect_filled(
         Rect::from_center_size(center, Vec2::splat(18.0)),
         4,
-        if *checked { palette.accent_fill } else { palette.control },
+        if *checked {
+            palette.accent_fill
+        } else {
+            palette.control
+        },
     );
     if *checked {
         ui.painter().add(Shape::line(
@@ -1045,9 +1067,18 @@ fn theme_style(theme: Theme) -> Style {
     for (widget, fill) in [
         (&mut widgets.noninteractive, palette.panel),
         (&mut widgets.inactive, palette.control),
-        (&mut widgets.hovered, palette.control.lerp_to_gamma(palette.text, 0.10)),
-        (&mut widgets.active, palette.control.lerp_to_gamma(palette.text, 0.16)),
-        (&mut widgets.open, palette.control.lerp_to_gamma(palette.text, 0.10)),
+        (
+            &mut widgets.hovered,
+            palette.control.lerp_to_gamma(palette.text, 0.10),
+        ),
+        (
+            &mut widgets.active,
+            palette.control.lerp_to_gamma(palette.text, 0.16),
+        ),
+        (
+            &mut widgets.open,
+            palette.control.lerp_to_gamma(palette.text, 0.10),
+        ),
     ] {
         widget.bg_stroke = Stroke::NONE;
         widget.corner_radius = CornerRadius::same(RADIUS);
@@ -1103,11 +1134,11 @@ fn dialog_frame(ctx: &egui::Context) -> Frame {
 
 fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
     let palette = Palette::for_ui(ui);
-    let label =
-        RichText::new(text)
-            .size(13.0)
-            .strong()
-            .color(if primary { palette.accent_ink } else { palette.text });
+    let label = RichText::new(text).size(13.0).strong().color(if primary {
+        palette.accent_ink
+    } else {
+        palette.text
+    });
     flat_button(
         ui,
         label,
@@ -1123,9 +1154,11 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
 
 fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
     let palette = Palette::for_ui(ui);
-    let label = RichText::new(text)
-        .size(12.0)
-        .color(if selected { palette.accent } else { palette.muted });
+    let label = RichText::new(text).size(12.0).color(if selected {
+        palette.accent
+    } else {
+        palette.muted
+    });
     flat_button(
         ui,
         label,
@@ -1194,11 +1227,8 @@ fn wave(ui: &Ui, response: &Response) -> Response {
 
 fn selection_ripple(ui: &Ui, response: &Response, center: Pos2) {
     if response.hovered() || response.has_focus() {
-        ui.painter().circle_filled(
-            center,
-            SELECTION_STATE_RADIUS,
-            interaction_tint(ui, 14),
-        );
+        ui.painter()
+            .circle_filled(center, SELECTION_STATE_RADIUS, interaction_tint(ui, 14));
     }
     ripple(ui, response, |_, progress, tint| {
         ui.painter()
@@ -1298,15 +1328,27 @@ mod tests {
         let ctx = egui::Context::default();
         theme(&ctx);
         for theme in [Theme::Light, Theme::Dark, Theme::Light] {
-            let _ = ctx.run(RawInput { system_theme: Some(theme), ..Default::default() }, |ctx| {
-                assert_eq!(ctx.theme(), theme);
-                let visuals = &ctx.style().visuals;
-                let palette = Palette::for_theme(theme);
-                assert_eq!(visuals.panel_fill, palette.background);
-                assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(RADIUS));
-                assert_eq!(visuals.widgets.open.corner_radius, CornerRadius::same(RADIUS));
-                assert_eq!(visuals.menu_corner_radius, CornerRadius::same(RADIUS));
-            });
+            let _ = ctx.run(
+                RawInput {
+                    system_theme: Some(theme),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(ctx.theme(), theme);
+                    let visuals = &ctx.style().visuals;
+                    let palette = Palette::for_theme(theme);
+                    assert_eq!(visuals.panel_fill, palette.background);
+                    assert_eq!(
+                        visuals.widgets.inactive.corner_radius,
+                        CornerRadius::same(RADIUS)
+                    );
+                    assert_eq!(
+                        visuals.widgets.open.corner_radius,
+                        CornerRadius::same(RADIUS)
+                    );
+                    assert_eq!(visuals.menu_corner_radius, CornerRadius::same(RADIUS));
+                },
+            );
         }
     }
 

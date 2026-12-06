@@ -54,17 +54,8 @@ jobs:
         env:
           HOPLINE_TEST_RUNTIME: ${{ github.workspace }}/dist/runtime
         run: |
-          cargo +stable fmt
+          cargo +stable fmt --check
           cargo +stable test --locked
-      - name: Export Rust formatting patch
-        if: always() && matrix.target == 'macos-arm64'
-        shell: bash
-        run: git diff --src-prefix=a/ --dst-prefix=b/ -- src > rust-format.patch
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always() && matrix.target == 'macos-arm64'
-        with:
-          name: rust-format
-          path: rust-format.patch
       - name: Build portable release
         run: cargo +stable build --locked --release
       - name: Package
