@@ -341,9 +341,11 @@ impl Session {
     }
 
     fn delay(&self) -> Result<u64> {
-        let path = format!(
-            "/proxies/{CORE_NODE}/delay?timeout=4500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
-        );
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("timeout", "4500")
+            .append_pair("url", config::NODE_TEST_URL)
+            .finish();
+        let path = format!("/proxies/{CORE_NODE}/delay?{query}");
         let value = request(&self.launch, "GET", &path, "", Duration::from_secs(5))
             .context("节点测试超时")?;
         value["delay"]

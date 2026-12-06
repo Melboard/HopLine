@@ -100,4 +100,4 @@ jobs:
           sha256sum HopLine-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \
-            --notes "Fixes a macOS proxy startup error, adds one-click updates on macOS, Windows and Linux, and follows the system light or dark appearance. The first upgrade from 0.1.1 still uses the existing manual installation flow. macOS builds use ad-hoc signing."
+            --notes "Fixes traffic through VLESS REALITY nodes that require X25519MLKEM768. Existing nodes prefer the hybrid handshake and can fall back to the legacy handshake. The connection screen now distinguishes a running local proxy from a successful node test. macOS builds use ad-hoc signing."

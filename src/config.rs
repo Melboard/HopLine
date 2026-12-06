@@ -4,6 +4,10 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 
 pub const GROUP: &str = "PROXY";
+pub const NODE_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const REALITY_HYBRID: &str = "HopLineRealityHybrid";
+const REALITY_LEGACY: &str = "HopLineRealityLegacy";
+const REALITY_KEM_OPTION: &str = "support-x25519mlkem768";
 pub const RULES: &[(&str, &str)] = &[
     ("cn-domain", "geosite/cn"),
     ("cn-ip", "geoip/cn"),
@@ -144,6 +148,30 @@ pub fn render(
         }
         Mode::Mainland => dns["nameserver-policy"] = json!({"rule-set:cn-domain": tunnel_dns}),
     }
+    let mut proxies = vec![node.outbound.clone()];
+    let mut groups = vec![json!({"name": GROUP, "type": "select", "proxies": [CORE_NODE]})];
+    if node.outbound["type"] == "vless"
+        && let Some(reality) = node.outbound["reality-opts"].as_object()
+        && !reality.contains_key(REALITY_KEM_OPTION)
+    {
+        // Recent REALITY servers can require the hybrid key share. Keep the
+        // original handshake as a fallback for older servers.
+        let mut hybrid = node.outbound.clone();
+        hybrid["name"] = json!(REALITY_HYBRID);
+        hybrid["reality-opts"][REALITY_KEM_OPTION] = json!(true);
+        proxies[0]["name"] = json!(REALITY_LEGACY);
+        proxies.insert(0, hybrid);
+        groups.push(json!({
+            "name": CORE_NODE,
+            "type": "fallback",
+            "proxies": [REALITY_HYBRID, REALITY_LEGACY],
+            "url": NODE_TEST_URL,
+            "expected-status": "204",
+            "timeout": 4500,
+            "max-failed-times": 2,
+            "lazy": true,
+        }));
+    }
     json!({
         "mixed-port": port,
         "allow-lan": false,
@@ -169,8 +197,8 @@ pub fn render(
             "dns-hijack": ["any:53", "tcp://any:53"],
         },
         "dns": dns,
-        "proxies": [&node.outbound],
-        "proxy-groups": [{"name": GROUP, "type": "select", "proxies": [CORE_NODE]}],
+        "proxies": proxies,
+        "proxy-groups": groups,
         "rule-providers": rule_providers,
         "rules": rules,
     })
@@ -179,6 +207,52 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reality_prefers_hybrid_and_preserves_explicit_compatibility() {
+        let mut node = crate::links::parse(concat!(
+            "vless://c5515518-ced0-4489-a2e3-6e5ffd6dc372@127.0.0.1:443",
+            "?security=reality&sni=example.org&fp=chrome",
+            "&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1234"
+        ))
+        .unwrap();
+        let controller = "127.0.0.1:12000".parse().unwrap();
+        let cfg = render(
+            &node,
+            Mode::Global,
+            Capture::System,
+            controller,
+            12001,
+            "test",
+        );
+        let variants = cfg["proxies"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["name"], REALITY_HYBRID);
+        assert_eq!(variants[0]["reality-opts"][REALITY_KEM_OPTION], true);
+        assert_eq!(variants[1]["name"], REALITY_LEGACY);
+        assert!(variants[1]["reality-opts"][REALITY_KEM_OPTION].is_null());
+        assert_eq!(cfg["proxy-groups"][1]["name"], CORE_NODE);
+        assert_eq!(cfg["proxy-groups"][1]["type"], "fallback");
+        assert_eq!(
+            cfg["proxy-groups"][1]["proxies"],
+            json!([REALITY_HYBRID, REALITY_LEGACY])
+        );
+        assert!(node.outbound["reality-opts"][REALITY_KEM_OPTION].is_null());
+
+        for enabled in [false, true] {
+            node.outbound["reality-opts"][REALITY_KEM_OPTION] = json!(enabled);
+            let cfg = render(
+                &node,
+                Mode::Global,
+                Capture::System,
+                controller,
+                12001,
+                "test",
+            );
+            assert_eq!(cfg["proxies"], json!([node.outbound]));
+            assert_eq!(cfg["proxy-groups"].as_array().unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn match_fallbacks_and_tun_dns() {

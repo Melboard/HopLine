@@ -200,7 +200,7 @@ impl State {
             Self::Offline => "未连接",
             Self::Connecting => "正在连接",
             Self::Disconnecting => "正在断开",
-            Self::Online(_) => "已连接",
+            Self::Online(_) => "代理运行中",
         }
     }
 }
