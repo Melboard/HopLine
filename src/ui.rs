@@ -451,7 +451,7 @@ impl App {
                 ui.label(heading("接管方式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
-                        for capture in [Capture::System, Capture::Tun] {
+                        for capture in [Capture::Tun, Capture::System] {
                             if segment(
                                 ui,
                                 capture.label(),
@@ -477,7 +477,7 @@ impl App {
                 ui.label(heading("分流模式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
-                        for mode in Mode::ALL {
+                        for mode in Mode::ALL.into_iter().rev() {
                             if segment(ui, mode.label(), next.mode == mode, !self.state.busy())
                                 .clicked()
                             {
@@ -1181,7 +1181,7 @@ fn segment_group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         .inner_margin(SEGMENT_INSET)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.with_layout(Layout::left_to_right(Align::Center), body);
+            ui.horizontal(body);
         });
 }
 
