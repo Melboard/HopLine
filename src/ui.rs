@@ -82,8 +82,10 @@ const SEGMENT_HEIGHT: f32 = 27.0;
 const SELECTION_STATE_RADIUS: f32 = 20.0;
 
 pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
-    let startup =
-        match store::data_dir().and_then(|dir| Instance::claim(&dir).map(|owner| (dir, owner))) {
+    let startup = match store::data_dir().and_then(|dir| {
+        let _guard = install::launch_guard(&dir, update_attempt.as_deref())?;
+        Instance::claim(&dir).map(|owner| (dir, owner))
+    }) {
             Ok((dir, Some(owner))) => Ok((dir, owner)),
             Ok((_, None)) => return Ok(()),
             Err(error) => Err(error),
@@ -107,9 +109,8 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
-            let ready = update_attempt.map(|attempt| (store::data_dir(), attempt));
             let app = startup.and_then(|(dir, owner)| App::open(cc, dir, owner));
-            Ok(Box::new(WindowApp { app, ready }))
+            Ok(Box::new(WindowApp { app, ready: update_attempt }))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
@@ -117,7 +118,7 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
 
 struct WindowApp {
     app: Result<App>,
-    ready: Option<(Result<PathBuf>, PathBuf)>,
+    ready: Option<PathBuf>,
 }
 
 impl eframe::App for WindowApp {
@@ -127,9 +128,10 @@ impl eframe::App for WindowApp {
             Ok(app) => {
                 app.show(ctx);
                 // A first frame has completed by the next egui pass.
-                if ctx.cumulative_frame_nr() > 0 && let Some((root, attempt)) = self.ready.take() {
-                    match root.and_then(|root| install::report_ready(&root, &attempt).map(|()| root)) {
-                        Ok(root) => install::clean_helpers(&root, Some(attempt)),
+                if ctx.cumulative_frame_nr() > 0 && let Some(attempt) = self.ready.take() {
+                    let root = app.settings_path.parent().expect("settings directory");
+                    match install::report_ready(root, &attempt) {
+                        Ok(()) => install::clean_helpers(root, Some(attempt)),
                         Err(error) => app.error = Some(format!("无法确认更新完成。{error:#}")),
                     }
                 } else if self.ready.is_some() {
@@ -407,6 +409,7 @@ impl App {
                             self.import = Some(Import::default());
                         }
                         ui.add_enabled_ui(!self.state.busy(), |ui| {
+                            ui.spacing_mut().interact_size.y = 32.0;
                             let combo = ComboBox::from_id_salt("active-node")
                                 .width(200.0)
                                 .selected_text(clipped_name(&node.label))
@@ -662,10 +665,11 @@ impl App {
                             ui.label(quiet("正在下载并准备安装…"));
                         }
                         UpdateState::Available(update) => {
-                            if button(ui, "更新并重启", true, true).clicked() {
+                            let install = button(ui, "更新并重启", true, true).clicked();
+                            ui.label(quiet(format!("有新版本 {}", update.version)));
+                            if install {
                                 self.install_update(ui.ctx(), update.clone());
                             }
-                            ui.label(quiet(format!("有新版本 {}", update.version)));
                         }
                         UpdateState::Restarting => {
                             ui.label(quiet("正在安装并重启…"));
@@ -1288,6 +1292,23 @@ fn clipped_disk(rect: Rect, origin: Pos2, radius: f32) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_system_theme_and_rounds_controls_in_both_palettes() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        for theme in [Theme::Light, Theme::Dark, Theme::Light] {
+            let _ = ctx.run(RawInput { system_theme: Some(theme), ..Default::default() }, |ctx| {
+                assert_eq!(ctx.theme(), theme);
+                let visuals = &ctx.style().visuals;
+                let palette = Palette::for_theme(theme);
+                assert_eq!(visuals.panel_fill, palette.background);
+                assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(RADIUS));
+                assert_eq!(visuals.widgets.open.corner_radius, CornerRadius::same(RADIUS));
+                assert_eq!(visuals.menu_corner_radius, CornerRadius::same(RADIUS));
+            });
+        }
+    }
 
     #[test]
     fn ripple_stays_inside_rounded_controls() {

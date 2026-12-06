@@ -30,13 +30,6 @@ struct Plan {
 }
 
 pub fn prepare(update: &Update, root: &Path, proxy: Option<u16>) -> Result<()> {
-    prepare_with(root, |updates| update::download(update, updates, proxy))
-}
-
-fn prepare_with(
-    root: &Path,
-    fetch: impl FnOnce(&Path) -> Result<tempfile::NamedTempFile>,
-) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let (target, stage_root) = install_location(&exe)?;
     let stage = tempfile::Builder::new()
@@ -46,7 +39,7 @@ fn prepare_with(
     let updates = root.join("updates");
     fs::create_dir_all(&updates)?;
     let attempt = tempfile::Builder::new().prefix("restart-").tempdir_in(&updates)?;
-    let package = fetch(attempt.path()).context("下载或校验更新包失败")?;
+    let package = update::download(update, attempt.path(), proxy).context("下载或校验更新包失败")?;
     let incoming = stage.path().join("incoming");
     let files = unpack(package.path(), &incoming, &exe)?;
     drop(package);
@@ -87,9 +80,11 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
     ensure!(valid_attempt(&root, &attempt), "无效的更新目录");
     let plan: Plan = store::read(&attempt.join(PLAN))?.context("更新计划缺失")?;
     let mut replacement = Replacement { plan: &plan, moved: Vec::new() };
+    // Keep normal launches out until the replacement passes its startup check.
+    let launch_lock = wait_for_lock(&root.join("update.lock"))?;
     let result = (|| {
         wait_for_parent(plan.parent)?;
-        let lock = wait_for_lock(&root)?;
+        let lock = wait_for_lock(&root.join("app.lock"))?;
         replacement.apply()?;
         drop(lock);
         launch_updated(&plan, &attempt)
@@ -98,7 +93,7 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
     if let Err(error) = result {
         let message = format!("更新失败。{error:#}");
         if !replacement.moved.is_empty() {
-            let lock = wait_for_lock(&root)?;
+            let lock = wait_for_lock(&root.join("app.lock"))?;
             if let Err(rollback) = replacement.rollback() {
                 let message = format!("{message}\n恢复失败。{rollback:#}\n旧版本备份位于 {}", plan.stage.display());
                 store::write(&root.join(FAILURE), &message)?;
@@ -109,7 +104,7 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
         store::write(&root.join(FAILURE), &message)?;
         let _ = fs::remove_dir_all(&plan.stage);
         File::create(attempt.join(DONE))?;
-        // If the original process never exited, it can keep running.
+        drop(launch_lock);
         let _ = command(&plan.exe).spawn();
         return Err(error);
     }
@@ -119,10 +114,18 @@ pub fn helper_main(attempt: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_lock(root: &Path) -> Result<File> {
+pub fn launch_guard(root: &Path, update_attempt: Option<&Path>) -> Result<Option<File>> {
+    if let Some(attempt) = update_attempt {
+        ensure!(valid_attempt(root, attempt), "无效的更新目录");
+        return Ok(None);
+    }
+    wait_for_lock(&root.join("update.lock")).map(Some)
+}
+
+fn wait_for_lock(path: &Path) -> Result<File> {
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(lock) = store::try_lock(&root.join("app.lock"))? {
+        if let Some(lock) = store::try_lock(path)? {
             return Ok(lock);
         }
         ensure!(Instant::now() < deadline, "HopLine 未退出");
@@ -134,11 +137,11 @@ fn wait_for_lock(root: &Path) -> Result<File> {
 fn wait_for_parent(pid: u32) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, WaitForSingleObject},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
     // The parent's image stays locked until its process terminates, even once
     // the app-level lock file has been released.
-    let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
@@ -200,12 +203,12 @@ pub fn previous_failure(root: &Path) -> Option<String> {
 }
 
 pub fn clean_helpers(root: &Path, active: Option<PathBuf>) {
-    let updates = root.join("updates");
+    let root = root.to_owned();
     thread::spawn(move || {
-        if let Ok(entries) = fs::read_dir(updates) {
+        if let Ok(entries) = fs::read_dir(root.join("updates")) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if valid_attempt(updates.parent().expect("updates parent"), &path) {
+                if valid_attempt(&root, &path) {
                     let _ = clean_helper(&path);
                 }
             }
@@ -257,7 +260,12 @@ impl Replacement<'_> {
         let backups = plan.stage.join("backup");
         fs::create_dir(&backups)?;
         if cfg!(target_os = "macos") {
-            return self.replace(&incoming, &plan.target, backups.join("HopLine.app"), true);
+            #[cfg(target_os = "macos")]
+            {
+                swap_bundles(&incoming, &plan.target)?;
+                self.moved.push((plan.target.clone(), Some(incoming)));
+            }
+            return Ok(());
         }
 
         for relative in &plan.files {
@@ -271,21 +279,19 @@ impl Replacement<'_> {
                 }
             }
             let backup = backups.join(self.moved.len().to_string());
-            self.replace(&incoming.join(relative), &target, backup, false)?;
+            self.replace(&incoming.join(relative), &target, backup)?;
         }
         Ok(())
     }
 
-    fn replace(&mut self, incoming: &Path, target: &Path, backup: PathBuf, directory: bool) -> Result<()> {
+    fn replace(&mut self, incoming: &Path, target: &Path, backup: PathBuf) -> Result<()> {
         let backup = match target.symlink_metadata() {
             Ok(meta) => {
                 ensure!(
-                    if directory { regular_directory(&meta) } else { meta.is_file() },
+                    meta.is_file(),
                     "无法安全替换 {}", target.display()
                 );
-                if directory {
-                    fs::rename(target, &backup)?;
-                } else if fs::hard_link(target, &backup).is_err() {
+                if fs::hard_link(target, &backup).is_err() {
                     fs::copy(target, &backup)?;
                 }
                 Some(backup)
@@ -293,28 +299,21 @@ impl Replacement<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let result = fs::rename(incoming, target).with_context(|| format!("无法安装 {}", target.display()));
-        if result.is_ok() || directory {
-            self.moved.push((target.to_owned(), backup));
-        }
-        result
+        fs::rename(incoming, target).with_context(|| format!("无法安装 {}", target.display()))?;
+        self.moved.push((target.to_owned(), backup));
+        Ok(())
     }
 
     fn rollback(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         for (target, backup) in self.moved.drain(..).rev() {
-            let result = (|| -> io::Result<()> {
-                match target.symlink_metadata() {
-                    Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target)?,
-                    Ok(_) => fs::remove_file(&target)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-                if let Some(backup) = backup {
-                    fs::rename(backup, &target)?;
-                }
-                Ok(())
-            })();
+            #[cfg(target_os = "macos")]
+            let result = swap_bundles(backup.as_deref().context("旧版应用备份缺失")?, &target);
+            #[cfg(not(target_os = "macos"))]
+            let result = match backup {
+                Some(backup) => fs::rename(backup, &target),
+                None => fs::remove_file(&target),
+            }.map_err(anyhow::Error::from);
             if let Err(error) = result {
                 errors.push(format!("{}: {error}", target.display()));
             }
@@ -322,6 +321,21 @@ impl Replacement<'_> {
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn swap_bundles(a: &Path, b: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    ensure!(
+        [a, b].into_iter().all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir())),
+        "无法交换应用，安装目录已移动"
+    );
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(io::Error::last_os_error()).context("无法交换新旧 HopLine.app");
+    }
+    Ok(())
 }
 
 fn regular_directory(meta: &fs::Metadata) -> bool {
