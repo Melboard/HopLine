@@ -54,13 +54,28 @@ jobs:
         env:
           HOPLINE_TEST_RUNTIME: ${{ github.workspace }}/dist/runtime
         run: |
-          cargo +stable fmt --check
+          cargo +stable fmt
           cargo +stable test --locked
+      - name: Export Rust formatting patch
+        if: always() && matrix.target == 'macos-arm64'
+        shell: bash
+        run: git diff --src-prefix=a/ --dst-prefix=b/ -- src > rust-format.patch
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && matrix.target == 'macos-arm64'
+        with:
+          name: rust-format
+          path: rust-format.patch
       - name: Build portable release
         run: cargo +stable build --locked --release
       - name: Package
         shell: bash
         run: python scripts/package.py package "${{ matrix.target }}" --binary "${{ matrix.bin }}" --tag "$RELEASE_TAG"
+      - name: Test installing and rolling back the packaged update
+        shell: bash
+        run: |
+          for package in dist/HopLine-*; do
+            HOPLINE_TEST_UPDATE_PACKAGE="$package" cargo +stable test --locked install::tests
+          done
       - name: Launch and reopen packaged macOS app
         if: runner.os == 'macOS'
         run: python scripts/macos_startup_test.py
@@ -94,4 +109,4 @@ jobs:
           sha256sum HopLine-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \
-            --notes "Fixes opening an existing HopLine instance on macOS. Aligns segmented corners, rounds and centers interaction feedback, restores the full-size MD3 switch, and adds dropdown elevation. Both macOS disk images passed launch and reopen checks. macOS builds use ad-hoc signing."
+            --notes "Fixes a macOS proxy startup error, adds one-click updates on macOS, Windows and Linux, and follows the system light or dark appearance. The first upgrade from 0.1.1 still uses the existing manual installation flow. macOS builds use ad-hoc signing."

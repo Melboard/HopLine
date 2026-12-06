@@ -1,6 +1,7 @@
 use crate::{
     config::{Capture, Mode},
     engine::{Action, Backend, Event},
+    install,
     instance::Instance,
     links,
     store::{self, Settings},
@@ -17,22 +18,70 @@ use std::{
     time::Duration,
 };
 
-const BG: Color32 = Color32::from_rgb(31, 31, 30);
-const SIDE: Color32 = Color32::from_rgb(25, 25, 24);
-const PANEL: Color32 = Color32::from_rgb(42, 42, 41);
-const CONTROL: Color32 = Color32::from_rgb(51, 51, 50);
-const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
-const MUTED: Color32 = Color32::from_rgb(167, 167, 166);
-const ACCENT: Color32 = Color32::from_rgb(217, 119, 87);
-const ACCENT_INK: Color32 = Color32::from_rgb(40, 23, 17);
-const GREEN: Color32 = Color32::from_rgb(125, 210, 167);
-const ERROR: Color32 = Color32::from_rgb(250, 151, 140);
+#[derive(Clone, Copy)]
+struct Palette {
+    background: Color32,
+    sidebar: Color32,
+    panel: Color32,
+    control: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    accent_fill: Color32,
+    accent_ink: Color32,
+    selected: Color32,
+    success: Color32,
+    error: Color32,
+    error_fill: Color32,
+}
+
+impl Palette {
+    fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self {
+                background: Color32::from_rgb(246, 246, 245),
+                sidebar: Color32::from_rgb(235, 235, 233),
+                panel: Color32::WHITE,
+                control: Color32::from_rgb(225, 225, 222),
+                text: Color32::from_rgb(31, 30, 28),
+                muted: Color32::from_rgb(87, 85, 82),
+                accent: Color32::from_rgb(142, 57, 33),
+                accent_fill: Color32::from_rgb(161, 65, 37),
+                accent_ink: Color32::WHITE,
+                selected: Color32::from_rgb(247, 220, 208),
+                success: Color32::from_rgb(17, 110, 69),
+                error: Color32::from_rgb(153, 38, 31),
+                error_fill: Color32::from_rgb(252, 226, 221),
+            },
+            Theme::Dark => Self {
+                background: Color32::from_rgb(31, 31, 30),
+                sidebar: Color32::from_rgb(25, 25, 24),
+                panel: Color32::from_rgb(42, 42, 41),
+                control: Color32::from_rgb(56, 55, 53),
+                text: Color32::from_rgb(232, 232, 232),
+                muted: Color32::from_rgb(171, 170, 167),
+                accent: Color32::from_rgb(255, 171, 142),
+                accent_fill: Color32::from_rgb(239, 142, 108),
+                accent_ink: Color32::from_rgb(40, 23, 17),
+                selected: Color32::from_rgb(79, 51, 43),
+                success: Color32::from_rgb(125, 210, 167),
+                error: Color32::from_rgb(250, 151, 140),
+                error_fill: Color32::from_rgb(59, 36, 32),
+            },
+        }
+    }
+
+    fn for_ui(ui: &Ui) -> Self {
+        Self::for_theme(if ui.visuals().dark_mode { Theme::Dark } else { Theme::Light })
+    }
+}
+
 const RADIUS: u8 = 8;
 const SEGMENT_INSET: i8 = 3;
 const SEGMENT_HEIGHT: f32 = 27.0;
 const SELECTION_STATE_RADIUS: f32 = 20.0;
 
-pub fn run() -> Result<()> {
+pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
     let startup =
         match store::data_dir().and_then(|dir| Instance::claim(&dir).map(|owner| (dir, owner))) {
             Ok((dir, Some(owner))) => Ok((dir, owner)),
@@ -58,26 +107,42 @@ pub fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
+            let ready = update_attempt.map(|attempt| (store::data_dir(), attempt));
             let app = startup.and_then(|(dir, owner)| App::open(cc, dir, owner));
-            Ok(Box::new(WindowApp(app)))
+            Ok(Box::new(WindowApp { app, ready }))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-struct WindowApp(Result<App>);
+struct WindowApp {
+    app: Result<App>,
+    ready: Option<(Result<PathBuf>, PathBuf)>,
+}
 
 impl eframe::App for WindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        match &mut self.0 {
-            Ok(app) => app.show(ctx),
+        let palette = Palette::for_theme(ctx.theme());
+        match &mut self.app {
+            Ok(app) => {
+                app.show(ctx);
+                // A first frame has completed by the next egui pass.
+                if ctx.cumulative_frame_nr() > 0 && let Some((root, attempt)) = self.ready.take() {
+                    match root.and_then(|root| install::report_ready(&root, &attempt).map(|()| root)) {
+                        Ok(root) => install::clean_helpers(&root, Some(attempt)),
+                        Err(error) => app.error = Some(format!("无法确认更新完成。{error:#}")),
+                    }
+                } else if self.ready.is_some() {
+                    ctx.request_repaint();
+                }
+            }
             Err(error) => {
                 CentralPanel::default().show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(110.0);
                         ui.label(heading("HopLine", 31.0));
                         ui.add_space(14.0);
-                        ui.label(RichText::new(format!("{error:#}")).color(ERROR));
+                        ui.label(RichText::new(format!("{error:#}")).color(palette.error));
                     });
                 });
             }
@@ -98,7 +163,7 @@ enum UpdateState {
     Current,
     Available(Update),
     Downloading,
-    Downloaded(PathBuf),
+    Restarting,
     Failed(String),
 }
 
@@ -171,6 +236,8 @@ impl App {
         let tray = Tray::new(window.clone()).ok();
         let reopen = window.clone();
         instance.listen(move || reopen.show())?;
+        let previous_failure = install::previous_failure(&dir);
+        install::clean_helpers(&dir, None);
         let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
             tray,
@@ -180,7 +247,7 @@ impl App {
             settings,
             page: Page::Connection,
             state: State::Offline,
-            error: None,
+            error: previous_failure,
             latency: None,
             testing: false,
             import: None,
@@ -200,7 +267,9 @@ impl App {
     }
 
     fn show(&mut self, ctx: &egui::Context) {
-        if self.tray.as_ref().is_some_and(|tray| !tray.exiting())
+        let palette = Palette::for_theme(ctx.theme());
+        if !matches!(self.update, UpdateState::Restarting)
+            && self.tray.as_ref().is_some_and(|tray| !tray.exiting())
             && ctx.input(|input| input.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -209,6 +278,10 @@ impl App {
         if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
             self.update = result;
             self.update_job = None;
+            if matches!(self.update, UpdateState::Restarting) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
         }
         for event in self.backend.events.try_iter() {
             match event {
@@ -230,14 +303,14 @@ impl App {
             .exact_width(212.0)
             .frame(
                 Frame::new()
-                    .fill(SIDE)
+                    .fill(palette.sidebar)
                     .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| self.sidebar(ui));
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(palette.background)
                     .inner_margin(Margin::symmetric(32, 26)),
             )
             .show(ctx, |ui| {
@@ -252,11 +325,11 @@ impl App {
                         if let Some(error) = &self.error {
                             ui.add_space(13.0);
                             Frame::new()
-                                .fill(Color32::from_rgb(59, 36, 32))
+                                .fill(palette.error_fill)
                                 .inner_margin(12)
                                 .corner_radius(RADIUS)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(error).color(ERROR));
+                                    ui.label(RichText::new(error).color(palette.error));
                                 });
                         }
                     });
@@ -266,6 +339,7 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
+        let palette = Palette::for_ui(ui);
         for (page, label) in [
             (Page::Connection, "连接"),
             (Page::Nodes, "节点"),
@@ -276,8 +350,8 @@ impl App {
                 ui,
                 RichText::new(label)
                     .size(13.0)
-                    .color(if selected { TEXT } else { MUTED }),
-                if selected { CONTROL } else { SIDE },
+                    .color(if selected { palette.text } else { palette.muted }),
+                if selected { palette.control } else { palette.sidebar },
                 vec2(ui.available_width(), 34.0),
                 true,
             );
@@ -288,6 +362,7 @@ impl App {
     }
 
     fn connection(&mut self, ui: &mut Ui) {
+        let palette = Palette::for_ui(ui);
         ui.label(heading("连接", 21.0));
         ui.add_space(13.0);
         let mut next = self.settings.clone();
@@ -308,12 +383,12 @@ impl App {
                     Some(Ok(ms)) => {
                         ui.label(
                             RichText::new(format!("节点可达 · {ms} ms"))
-                                .color(GREEN)
+                                .color(palette.success)
                                 .size(11.0),
                         );
                     }
                     Some(Err(error)) => {
-                        ui.label(RichText::new(error).color(ERROR).size(11.0));
+                        ui.label(RichText::new(error).color(palette.error).size(11.0));
                     }
                     None => {}
                 }
@@ -358,7 +433,7 @@ impl App {
                 ui.label(heading("接管方式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
-                        for capture in [Capture::Tun, Capture::System] {
+                        for capture in [Capture::System, Capture::Tun] {
                             if segment(
                                 ui,
                                 capture.label(),
@@ -384,7 +459,7 @@ impl App {
                 ui.label(heading("分流模式", 14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     segment_group(ui, |ui| {
-                        for mode in Mode::ALL.into_iter().rev() {
+                        for mode in Mode::ALL {
                             if segment(ui, mode.label(), next.mode == mode, !self.state.busy())
                                 .clicked()
                             {
@@ -556,6 +631,7 @@ impl App {
     }
 
     fn preferences(&mut self, ui: &mut Ui) {
+        let palette = Palette::for_ui(ui);
         ui.label(heading("设置", 21.0));
         ui.add_space(13.0);
         let mut next = self.settings.clone();
@@ -583,22 +659,16 @@ impl App {
                             ui.label(quiet("正在检查…"));
                         }
                         UpdateState::Downloading => {
-                            ui.label(quiet("正在下载并校验…"));
+                            ui.label(quiet("正在下载并准备安装…"));
                         }
                         UpdateState::Available(update) => {
-                            if button(ui, "下载更新", true, true).clicked() {
-                                self.download_update(ui.ctx(), update.clone());
-                            } else {
-                                ui.label(quiet(format!("有新版本 {}", update.version)));
+                            if button(ui, "更新并重启", true, true).clicked() {
+                                self.install_update(ui.ctx(), update.clone());
                             }
+                            ui.label(quiet(format!("有新版本 {}", update.version)));
                         }
-                        UpdateState::Downloaded(path) => {
-                            if button(ui, "打开目录", false, true).clicked()
-                                && let Some(dir) = path.parent()
-                                && let Err(error) = update::open_folder(dir)
-                            {
-                                self.update = UpdateState::Failed(error.to_string());
-                            }
+                        UpdateState::Restarting => {
+                            ui.label(quiet("正在安装并重启…"));
                         }
                         _ => {
                             if button(ui, "检查更新", false, true).clicked() {
@@ -612,13 +682,8 @@ impl App {
                 UpdateState::Current => {
                     ui.label(quiet("已是最新版本。"));
                 }
-                UpdateState::Downloaded(_) => {
-                    ui.label(quiet(
-                        "更新包已通过校验。退出应用后，用更新包替换当前版本。",
-                    ));
-                }
                 UpdateState::Failed(error) => {
-                    ui.label(RichText::new(error).size(12.0).color(ERROR));
+                    ui.label(RichText::new(error).size(12.0).color(palette.error));
                 }
                 _ => {}
             }
@@ -627,7 +692,7 @@ impl App {
         ui.label(
             RichText::new(format!("内核基于 Mihomo 版本 {}", kernel_version()))
                 .size(11.0)
-                .color(MUTED.gamma_multiply(0.76)),
+                .weak(),
         );
     }
 
@@ -651,15 +716,15 @@ impl App {
         });
     }
 
-    fn download_update(&mut self, ctx: &egui::Context, update: Update) {
+    fn install_update(&mut self, ctx: &egui::Context, update: Update) {
         let Some(root) = self.settings_path.parent().map(PathBuf::from) else {
             return;
         };
         let proxy = self.release_proxy();
         self.update = UpdateState::Downloading;
-        self.start_update_job(ctx, move || match update::download(update, &root, proxy) {
-            Ok(path) => UpdateState::Downloaded(path),
-            Err(error) => UpdateState::Failed(format!("更新下载失败。{error:#}")),
+        self.start_update_job(ctx, move || match install::prepare(&update, &root, proxy) {
+            Ok(()) => UpdateState::Restarting,
+            Err(error) => UpdateState::Failed(format!("无法准备更新。{error:#}")),
         });
     }
 
@@ -678,17 +743,18 @@ impl App {
     }
 
     fn import_dialog(&mut self, ctx: &egui::Context) {
+        let palette = Palette::for_theme(ctx.theme());
         let Some(mut import) = self.import.take() else {
             return;
         };
         let response = Modal::new(Id::new("import"))
-            .frame(dialog_frame())
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.label(heading("添加节点", 21.0));
                 ui.add_space(10.0);
                 let editor = Frame::new()
-                    .fill(BG)
+                    .fill(palette.background)
                     .corner_radius(RADIUS)
                     .show(ui, |ui| {
                         ScrollArea::vertical()
@@ -704,7 +770,7 @@ impl App {
                                         .char_limit(links::MAX_SHARE_BYTES)
                                         .hint_text(
                                             RichText::new("此处填写节点")
-                                                .color(Color32::from_gray(107)),
+                                                .weak(),
                                         )
                                         .hint_text_font(TextStyle::Body)
                                         .font(TextStyle::Monospace),
@@ -718,7 +784,7 @@ impl App {
                     import.focused = true;
                 }
                 if let Some(error) = &import.error {
-                    ui.label(RichText::new(error).color(ERROR));
+                    ui.label(RichText::new(error).color(palette.error));
                 }
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -754,7 +820,7 @@ impl App {
         };
         let label = clipped_name(&node.label);
         let response = Modal::new(Id::new("delete"))
-            .frame(dialog_frame())
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.set_width(350.0);
                 ui.label(heading("删除节点", 22.0));
@@ -844,6 +910,7 @@ fn import_nodes(current: &Settings, text: &str) -> Result<Settings> {
 }
 
 fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
+    let palette = Palette::for_ui(ui);
     ui.horizontal(|ui| {
         ui.set_height(48.0);
         ui.label(heading(label, 14.0));
@@ -859,10 +926,10 @@ fn settings_toggle(ui: &mut Ui, label: &str, enabled: &mut bool) {
             let (track, thumb, radius) =
                 switch_geometry(target, fraction, response.is_pointer_button_down_on());
             ui.painter()
-                .rect_filled(track, 16, CONTROL.lerp_to_gamma(ACCENT, fraction));
+                .rect_filled(track, 16, palette.control.lerp_to_gamma(palette.accent_fill, fraction));
             selection_ripple(ui, &response, thumb);
             ui.painter()
-                .circle_filled(thumb, radius, MUTED.lerp_to_gamma(ACCENT_INK, fraction));
+                .circle_filled(thumb, radius, palette.muted.lerp_to_gamma(palette.accent_ink, fraction));
             response.on_hover_text(if *enabled { "开启" } else { "关闭" });
         });
     });
@@ -883,6 +950,7 @@ fn switch_geometry(target: Rect, fraction: f32, pressed: bool) -> (Rect, Pos2, f
 }
 
 fn share_checkbox(ui: &mut Ui, checked: &mut bool) -> Response {
+    let palette = Palette::for_ui(ui);
     let (target, mut response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
     if response.clicked() {
         *checked = !*checked;
@@ -895,7 +963,7 @@ fn share_checkbox(ui: &mut Ui, checked: &mut bool) -> Response {
     ui.painter().rect_filled(
         Rect::from_center_size(center, Vec2::splat(18.0)),
         4,
-        if *checked { ACCENT } else { CONTROL },
+        if *checked { palette.accent_fill } else { palette.control },
     );
     if *checked {
         ui.painter().add(Shape::line(
@@ -904,7 +972,7 @@ fn share_checkbox(ui: &mut Ui, checked: &mut bool) -> Response {
                 center + vec2(-1.0, 3.0),
                 center + vec2(5.0, -3.0),
             ],
-            Stroke::new(1.8_f32, ACCENT_INK),
+            Stroke::new(1.8_f32, palette.accent_ink),
         ));
     }
     response.on_hover_text("选中以分享")
@@ -937,12 +1005,23 @@ fn theme(ctx: &egui::Context) {
         list.insert(1, "chinese".into());
     }
     ctx.set_fonts(fonts);
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.set_style_of(theme, theme_style(theme));
+    }
+    ctx.set_theme(egui::ThemePreference::System);
+}
+
+fn theme_style(theme: Theme) -> Style {
+    let palette = Palette::for_theme(theme);
     let mut style = Style {
-        visuals: Visuals::dark(),
+        visuals: match theme {
+            Theme::Light => Visuals::light(),
+            Theme::Dark => Visuals::dark(),
+        },
         ..Default::default()
     };
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = PANEL;
+    style.visuals.panel_fill = palette.background;
+    style.visuals.window_fill = palette.panel;
     style.visuals.window_stroke = Stroke::NONE;
     style.visuals.window_corner_radius = CornerRadius::same(RADIUS);
     style.visuals.menu_corner_radius = CornerRadius::same(RADIUS);
@@ -951,19 +1030,20 @@ fn theme(ctx: &egui::Context) {
         offset: [0, 6],
         blur: 18,
         spread: 2,
-        color: Color32::from_black_alpha(148),
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 148 } else { 45 }),
     };
-    style.visuals.text_edit_bg_color = Some(BG);
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.30);
-    style.visuals.selection.stroke = Stroke::NONE;
+    style.visuals.text_edit_bg_color = Some(palette.background);
+    style.visuals.override_text_color = Some(palette.text);
+    style.visuals.weak_text_color = Some(palette.muted);
+    style.visuals.selection.bg_fill = palette.selected;
+    style.visuals.selection.stroke = Stroke::new(1.0, palette.accent);
     let widgets = &mut style.visuals.widgets;
     for (widget, fill) in [
-        (&mut widgets.noninteractive, PANEL),
-        (&mut widgets.inactive, CONTROL),
-        (&mut widgets.hovered, CONTROL.lerp_to_gamma(TEXT, 0.10)),
-        (&mut widgets.active, CONTROL.lerp_to_gamma(TEXT, 0.16)),
-        (&mut widgets.open, CONTROL.lerp_to_gamma(TEXT, 0.10)),
+        (&mut widgets.noninteractive, palette.panel),
+        (&mut widgets.inactive, palette.control),
+        (&mut widgets.hovered, palette.control.lerp_to_gamma(palette.text, 0.10)),
+        (&mut widgets.active, palette.control.lerp_to_gamma(palette.text, 0.16)),
+        (&mut widgets.open, palette.control.lerp_to_gamma(palette.text, 0.10)),
     ] {
         widget.bg_stroke = Stroke::NONE;
         widget.corner_radius = CornerRadius::same(RADIUS);
@@ -973,15 +1053,15 @@ fn theme(ctx: &egui::Context) {
     }
     style.spacing.button_padding = vec2(12.0, 6.0);
     style.spacing.item_spacing = vec2(8.0, 5.0);
-    ctx.set_style(style);
+    style
 }
 
 fn heading(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).size(size).strong().color(TEXT)
+    RichText::new(text).size(size).strong()
 }
 
 fn quiet(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(12.0).color(MUTED)
+    RichText::new(text).size(12.0).weak()
 }
 
 fn kernel_version() -> &'static str {
@@ -998,8 +1078,9 @@ fn kernel_version() -> &'static str {
 }
 
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    let palette = Palette::for_ui(ui);
     Frame::new()
-        .fill(PANEL)
+        .fill(palette.panel)
         .corner_radius(RADIUS)
         .inner_margin(Margin::symmetric(15, 11))
         .show(ui, |ui| {
@@ -1008,24 +1089,26 @@ fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         });
 }
 
-fn dialog_frame() -> Frame {
+fn dialog_frame(ctx: &egui::Context) -> Frame {
+    let palette = Palette::for_theme(ctx.theme());
     Frame::new()
-        .fill(PANEL)
+        .fill(palette.panel)
         .corner_radius(RADIUS)
         .inner_margin(22)
 }
 
 fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
+    let palette = Palette::for_ui(ui);
     let label =
         RichText::new(text)
             .size(13.0)
             .strong()
-            .color(if primary { ACCENT_INK } else { TEXT });
+            .color(if primary { palette.accent_ink } else { palette.text });
     flat_button(
         ui,
         label,
         if primary {
-            ACCENT
+            palette.accent_fill
         } else {
             Color32::TRANSPARENT
         },
@@ -1035,14 +1118,15 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> Response {
 }
 
 fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
+    let palette = Palette::for_ui(ui);
     let label = RichText::new(text)
         .size(12.0)
-        .color(if selected { ACCENT } else { MUTED });
+        .color(if selected { palette.accent } else { palette.muted });
     flat_button(
         ui,
         label,
         if selected {
-            CONTROL
+            palette.selected
         } else {
             Color32::TRANSPARENT
         },
@@ -1052,29 +1136,31 @@ fn segment(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> Response {
 }
 
 fn segment_group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    let palette = Palette::for_ui(ui);
     Frame::new()
-        .fill(BG)
+        .fill(palette.background)
         // The inner and outer corner arcs share a center.
         .corner_radius(RADIUS + SEGMENT_INSET as u8)
         .inner_margin(SEGMENT_INSET)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(body);
+            ui.with_layout(Layout::left_to_right(Align::Center), body);
         });
 }
 
 fn flat_button(ui: &mut Ui, label: RichText, fill: Color32, size: Vec2, enabled: bool) -> Response {
+    let palette = Palette::for_ui(ui);
     let response = ui
         .scope(|ui| {
             let widgets = &mut ui.visuals_mut().widgets;
             widgets.inactive.weak_bg_fill = fill;
             let base = if fill == Color32::TRANSPARENT {
-                CONTROL
+                palette.control
             } else {
                 fill
             };
-            widgets.hovered.weak_bg_fill = base.lerp_to_gamma(TEXT, 0.08);
-            widgets.active.weak_bg_fill = base.lerp_to_gamma(TEXT, 0.14);
+            widgets.hovered.weak_bg_fill = base.lerp_to_gamma(palette.text, 0.08);
+            widgets.active.weak_bg_fill = base.lerp_to_gamma(palette.text, 0.14);
             ui.add_enabled(enabled, Button::new(label).min_size(size))
         })
         .inner;
@@ -1107,7 +1193,7 @@ fn selection_ripple(ui: &Ui, response: &Response, center: Pos2) {
         ui.painter().circle_filled(
             center,
             SELECTION_STATE_RADIUS,
-            Color32::from_white_alpha(14),
+            interaction_tint(ui, 14),
         );
     }
     ripple(ui, response, |_, progress, tint| {
@@ -1134,7 +1220,7 @@ fn ripple(ui: &Ui, response: &Response, paint: impl FnOnce(Pos2, f32, Color32)) 
         if t < 1.0 {
             if t > 0.0 {
                 let progress = 1.0 - (1.0 - t).powi(3);
-                let tint = Color32::from_white_alpha((40.0 * (1.0 - t)) as u8);
+                let tint = interaction_tint(ui, (40.0 * (1.0 - t)) as u8);
                 paint(origin, progress, tint);
             }
             ui.ctx().request_repaint();
@@ -1142,6 +1228,11 @@ fn ripple(ui: &Ui, response: &Response, paint: impl FnOnce(Pos2, f32, Color32)) 
             ui.data_mut(|data| data.remove::<(f64, Pos2)>(id));
         }
     }
+}
+
+fn interaction_tint(ui: &Ui, alpha: u8) -> Color32 {
+    let [red, green, blue, _] = Palette::for_ui(ui).text.to_array();
+    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
 }
 
 fn clipped_disk(rect: Rect, origin: Pos2, radius: f32) -> Vec<Pos2> {

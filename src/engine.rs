@@ -248,13 +248,16 @@ impl Session {
         let stream = (|| -> Result<TcpStream> {
             loop {
                 ensure!(!cancelled.load(Ordering::Relaxed), "启动已取消");
-                if let Ok((mut stream, _)) = listener.accept() {
-                    stream.set_read_timeout(Some(Duration::from_millis(600)))?;
-                    let mut claimed = [0_u8; 32];
-                    if stream.read_exact(&mut claimed).is_ok() && claimed == token.as_bytes() {
-                        stream.write_all(b"y")?;
-                        return Ok(stream);
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Some(stream) = authenticate_worker(stream, token.as_bytes())? {
+                            return Ok(stream);
+                        }
                     }
+                    Err(error) if matches!(
+                        error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                    Err(error) => return Err(error).context("无法接收代理进程连接"),
                 }
                 if let Some(child) = &mut approval
                     && child.try_wait()?.is_some()
@@ -395,6 +398,20 @@ fn preserve_time(source: &fs::File, target: &fs::File) -> Result<()> {
     let time = source.metadata()?.modified()?;
     target.set_times(fs::FileTimes::new().set_modified(time))?;
     Ok(())
+}
+
+fn authenticate_worker(mut stream: TcpStream, token: &[u8]) -> Result<Option<TcpStream>> {
+    // Darwin inherits O_NONBLOCK from the listener. Read timeouts only apply
+    // in blocking mode, including the subsequent wait for Mihomo readiness.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_millis(600)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(600)))?;
+    let mut claimed = [0; 32];
+    if stream.read_exact(&mut claimed).is_err() || claimed != token {
+        return Ok(None);
+    }
+    stream.write_all(b"y")?;
+    Ok(Some(stream))
 }
 
 fn read_reply(stream: &mut TcpStream) -> Result<Reply> {
@@ -693,6 +710,30 @@ mod tests {
             secret: Uuid::new_v4().to_string(),
             journal: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn waits_for_worker_handshake_and_delayed_ready_reply() {
+        let listener = TcpListener::bind(LOOPBACK).unwrap();
+        let address = listener.local_addr().unwrap();
+        let token = *b"0123456789abcdef0123456789abcdef";
+        let mut worker = TcpStream::connect(address).unwrap();
+        worker.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Reproduce the flags inherited from a nonblocking listener on macOS.
+        stream.set_nonblocking(true).unwrap();
+        let child = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            worker.write_all(&token).unwrap();
+            let mut ack = [0];
+            worker.read_exact(&mut ack).unwrap();
+            assert_eq!(ack, *b"y");
+            thread::sleep(Duration::from_millis(60));
+            send_reply(&mut worker, Reply::Ready).unwrap();
+        });
+        let mut stream = authenticate_worker(stream, &token).unwrap().unwrap();
+        assert!(matches!(read_reply(&mut stream).unwrap(), Reply::Ready));
+        child.join().unwrap();
     }
 
     #[test]

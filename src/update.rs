@@ -3,10 +3,8 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
-    process::Command,
+    path::Path,
     time::Duration,
 };
 
@@ -125,19 +123,18 @@ fn digest(asset: &Asset) -> Result<&str> {
     Ok(value)
 }
 
-pub fn download(update: Update, root: &Path, proxy: Option<u16>) -> Result<PathBuf> {
-    let asset = update.asset;
-    let expected = digest(&asset)?;
-    let folder = root.join("updates");
-    fs::create_dir_all(&folder)?;
-    let path = folder.join(&asset.name);
+pub fn download(update: &Update, folder: &Path, proxy: Option<u16>) -> Result<tempfile::NamedTempFile> {
+    let asset = &update.asset;
+    let expected = digest(asset)?;
     let agent = client(proxy, Duration::from_secs(180))?;
     let mut response = agent
         .get(&asset.browser_download_url)
         .header("User-Agent", concat!("HopLine/", env!("CARGO_PKG_VERSION")))
         .call()?;
     let mut reading = response.body_mut().as_reader().take(asset.size + 1);
-    let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+    let mut file = tempfile::Builder::new()
+        .suffix(if cfg!(target_os = "macos") { ".dmg" } else { ".package" })
+        .tempfile_in(folder)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut total = 0;
@@ -156,22 +153,7 @@ pub fn download(update: Update, root: &Path, proxy: Option<u16>) -> Result<PathB
         "更新包校验失败"
     );
     file.as_file().sync_all()?;
-    file.persist(&path).map_err(|error| error.error)?;
-    Ok(path)
-}
-
-pub fn open_folder(path: &Path) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    let program = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let program = "/usr/bin/open";
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    Command::new(program)
-        .arg(path)
-        .spawn()
-        .context("无法打开更新包目录")?;
-    Ok(())
+    Ok(file)
 }
 
 #[cfg(test)]
