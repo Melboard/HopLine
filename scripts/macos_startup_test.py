@@ -8,7 +8,8 @@ import tempfile
 import time
 
 
-APP_PROBE = """+import AppKit
+APP_PROBE = """
+import AppKit
 import CoreGraphics
 
 let pid = pid_t(CommandLine.arguments[2])!
