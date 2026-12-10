@@ -6,11 +6,15 @@
 //! them. The marker is a volatile key under HKLM, which a reboot clears too.
 use crate::config::TUN_DEVICE;
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs, io,
-    net::IpAddr,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     ptr,
@@ -20,12 +24,21 @@ use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND,
-            FWP_E_SUBLAYER_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS,
+            FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, GetLastError,
+            HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
         },
         NetworkManagement::{
-            IpHelper::ConvertInterfaceAliasToLuid, Ndis::NET_LUID_LH, WindowsFilteringPlatform::*,
+            IpHelper::{
+                ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, CreateIpForwardEntry2,
+                DeleteIpForwardEntry2, FreeMibTable, GetIfEntry2, GetIpForwardEntry2,
+                GetUnicastIpAddressTable, InitializeIpForwardEntry, MIB_IF_ROW2,
+                MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_TABLE,
+            },
+            Ndis::NET_LUID_LH,
+            WindowsFilteringPlatform::*,
         },
+        Networking::WinSock::{AF_INET, AF_INET6, MIB_IPPROTO_NETMGMT, SOCKADDR_INET},
         System::{
             Com::CoTaskMemFree,
             Diagnostics::ToolHelp::{
@@ -33,6 +46,7 @@ use windows_sys::{
                 TH32CS_SNAPPROCESS,
             },
             Rpc::RPC_C_AUTHN_WINNT,
+            SystemInformation::GetSystemDirectoryW,
             Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
@@ -77,7 +91,8 @@ enum Stage {
     /// Connections this computer accepts, which would answer from the real IP.
     Accept,
     /// Packets this computer routes for others, as with connection sharing.
-    /// WSL2 and Hyper-V NAT bypass this layer, and every other WFP layer.
+    /// WSL2 and Hyper-V NAT bypass this layer, and every other WFP layer:
+    /// routes and the Hyper-V firewall keep those in, see `fence`.
     Forward,
 }
 
@@ -230,13 +245,16 @@ fn apply(server: IpAddr) -> Result<()> {
         Ok(())
     })?;
     *TUNNEL_LUID.lock().unwrap() = Some(None);
-    Ok(())
+    fence()
 }
 
 /// Lets traffic into the current tunnel. Until it exists, or after it goes
 /// away, everything that would have used it stays blocked.
 pub fn follow_tunnel() -> Result<()> {
     let luid = tunnel_luid();
+    if let Some(luid) = luid {
+        route_through_tunnel(luid)?;
+    }
     let mut known = TUNNEL_LUID.lock().unwrap();
     if *known == Some(luid) {
         return Ok(());
@@ -265,6 +283,9 @@ fn tunnel_luid() -> Option<u64> {
 }
 
 pub fn unload() -> Result<()> {
+    // Taken down even if the WFP rules then fail to go, so a retry finds
+    // only those; and the rules go even if this fails.
+    let fences = unfence();
     let engine = Engine::open()?;
     engine.transaction(|engine| {
         engine.remove(0..SLOTS)?;
@@ -274,8 +295,283 @@ pub fn unload() -> Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).context("无法清除防火墙锁状态")
         }
-        _ => Ok(()),
+        _ => fences,
     }
+}
+
+// Virtual machines.
+//
+// WSL2 and Hyper-V guests on a NAT switch reach the network through WinNAT,
+// which no WFP layer sees, but which does follow this computer's routes. So:
+// - Routes for both halves of the address space point at the loopback
+//   interface, where they go nowhere. Halves beat the router's default route,
+//   so with the tunnel gone the guests have no way out. While the tunnel is
+//   up, the same halves on the tunnel win over these by metric.
+// - Local addresses stay reachable through their own routes, as they do for
+//   this computer, but DNS to them would leave through the router, so the
+//   Hyper-V firewall blocks it for WSL. Other Hyper-V guests are not
+//   covered there.
+// The Claude app's Cowork VM is not among these: its traffic leaves through
+// cowork-svc.exe on this computer, which the WFP rules already hold.
+//
+// The routes are not persistent; a reboot removes them with the WFP rules.
+// The Hyper-V firewall keeps its rules across reboots, so a lock that was
+// never released leaves them behind; locking or unlocking again removes
+// them, or, as administrator:
+//   Remove-NetFirewallHyperVRule -Name 'HopLine-*'
+
+/// Each half is one bit longer than a default route.
+const HALVES: [(IpAddr, u8); 4] = [
+    (IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1),
+    (IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1),
+    (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1),
+    (IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)), 1),
+];
+/// Loses to the tunnel's halves, which use metric 0.
+const DEAD_END_METRIC: u32 = 9999;
+const IF_TYPE_SOFTWARE_LOOPBACK: u64 = 24;
+
+/// Addresses that stay on the local network: DNS to these could bypass the
+/// tunnel. CGNAT is here because a phone's hotspot can hand those out.
+const PRIVATE_V4: [(Ipv4Addr, u8); 5] = [
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+];
+const PRIVATE_V6: [&str; 2] = ["fc00::/7", "fe80::/10"];
+const WSL_CREATOR: &str = "{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}";
+const HYPERV_RULE: &str = "HopLine-ClaudeMode-WSL-DNS";
+
+fn fence() -> Result<()> {
+    let loopback = loopback_luid()?;
+    for half in HALVES {
+        add_route(loopback, half, DEAD_END_METRIC)?;
+    }
+    fence_wsl()
+}
+
+fn unfence() -> Result<()> {
+    let mut result = Ok(());
+    let mut keep = |step: Result<()>| {
+        if result.is_ok() {
+            result = step;
+        }
+    };
+    match loopback_luid() {
+        Ok(loopback) => {
+            for half in HALVES {
+                keep(delete_route(loopback, half));
+            }
+        }
+        Err(error) => keep(Err(error)),
+    }
+    if let Some(tunnel) = tunnel_luid() {
+        for half in HALVES.into_iter().filter(|(address, _)| address.is_ipv4()) {
+            keep(delete_route(tunnel, half));
+        }
+    }
+    keep(powershell(&format!(
+        "if (Get-Command Remove-NetFirewallHyperVRule -ErrorAction SilentlyContinue) {{ \
+         Remove-NetFirewallHyperVRule -Name '{HYPERV_RULE}-*' -ErrorAction SilentlyContinue }}"
+    )));
+    result
+}
+
+/// Mihomo routes everything into the tunnel with a default route, which the
+/// dead-end halves outrank, so the tunnel gets halves of its own. It only
+/// carries IPv4.
+fn route_through_tunnel(tunnel: u64) -> Result<()> {
+    for half in HALVES.into_iter().filter(|(address, _)| address.is_ipv4()) {
+        let mut row = route_row(tunnel, half, 0);
+        if unsafe { GetIpForwardEntry2(&mut row) } != 0 {
+            add_route(tunnel, half, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// The loopback interface is always index 1; the type check makes sure.
+fn loopback_luid() -> Result<u64> {
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let error = unsafe { ConvertInterfaceIndexToLuid(1, &mut luid) };
+    let value = unsafe { luid.Value };
+    ensure!(
+        error == 0 && value >> 48 == IF_TYPE_SOFTWARE_LOOPBACK,
+        "找不到回环网卡"
+    );
+    Ok(value)
+}
+
+fn socket_address(address: IpAddr) -> SOCKADDR_INET {
+    let mut socket: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match address {
+        IpAddr::V4(address) => {
+            socket.Ipv4.sin_family = AF_INET;
+            // Network byte order, which the octets already are.
+            socket.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(address.octets());
+        }
+        IpAddr::V6(address) => {
+            socket.Ipv6.sin6_family = AF_INET6;
+            socket.Ipv6.sin6_addr.u.Byte = address.octets();
+        }
+    }
+    socket
+}
+
+/// An on-link route, which needs no gateway.
+fn route_row(luid: u64, (address, bits): (IpAddr, u8), metric: u32) -> MIB_IPFORWARD_ROW2 {
+    let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = NET_LUID_LH { Value: luid };
+    row.DestinationPrefix.Prefix = socket_address(address);
+    row.DestinationPrefix.PrefixLength = bits;
+    row.NextHop = socket_address(match address {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    });
+    row.Metric = metric;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    row
+}
+
+fn add_route(luid: u64, half: (IpAddr, u8), metric: u32) -> Result<()> {
+    let code = unsafe { CreateIpForwardEntry2(&route_row(luid, half, metric)) };
+    if code == ERROR_OBJECT_ALREADY_EXISTS {
+        return Ok(());
+    }
+    check(code, "无法添加路由")
+}
+
+fn delete_route(luid: u64, half: (IpAddr, u8)) -> Result<()> {
+    let code = unsafe { DeleteIpForwardEntry2(&route_row(luid, half, 0)) };
+    if code == ERROR_NOT_FOUND {
+        return Ok(());
+    }
+    check(code, "无法移除路由")
+}
+
+/// Blocks DNS from WSL to the local network, except to this computer's own
+/// side of the WSL switch, which answers through this computer's resolver.
+fn fence_wsl() -> Result<()> {
+    let own = hyperv_subnets()?;
+    let mut remote: Vec<String> = without(&PRIVATE_V4.map(range), &own)
+        .into_iter()
+        .map(|(first, last)| format!("'{}-{}'", Ipv4Addr::from(first), Ipv4Addr::from(last)))
+        .collect();
+    remote.extend(PRIVATE_V6.iter().map(|network| format!("'{network}'")));
+    let remote = remote.join(",");
+    let name = "HopLine Claude 模式：不让 WSL 直接查局域网 DNS。关闭 Claude 模式时自动删除；\
+                如有残留，用管理员 PowerShell 运行 Remove-NetFirewallHyperVRule -Name 'HopLine-*'";
+    powershell(&format!(
+        "if (-not (Get-Command New-NetFirewallHyperVRule -ErrorAction SilentlyContinue)) {{ exit 0 }}
+         if (-not (Get-NetFirewallHyperVVMCreator | Where-Object VMCreatorId -eq '{WSL_CREATOR}')) {{ exit 0 }}
+         Remove-NetFirewallHyperVRule -Name '{HYPERV_RULE}-*' -ErrorAction SilentlyContinue
+         foreach ($protocol in 'TCP', 'UDP') {{
+             New-NetFirewallHyperVRule -Name \"{HYPERV_RULE}-$protocol\" -DisplayName \"{name}\" `
+                 -VMCreatorId '{WSL_CREATOR}' -Direction Outbound -Action Block -Protocol $protocol `
+                 -RemotePorts 53, 853 -RemoteAddresses {remote} | Out-Null
+         }}"
+    ))
+}
+
+fn range((network, bits): (Ipv4Addr, u8)) -> (u32, u32) {
+    let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+    let first = u32::from(network) & mask;
+    (first, first | !mask)
+}
+
+/// `ranges` with every one of `holes` cut out.
+fn without(ranges: &[(u32, u32)], holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut ranges = ranges.to_vec();
+    for &(start, end) in holes {
+        ranges = ranges
+            .into_iter()
+            .flat_map(|(first, last)| {
+                if end < first || start > last {
+                    return vec![(first, last)];
+                }
+                let mut parts = Vec::new();
+                if first < start {
+                    parts.push((first, start - 1));
+                }
+                if end < last {
+                    parts.push((end + 1, last));
+                }
+                parts
+            })
+            .collect();
+    }
+    ranges
+}
+
+/// The IPv4 networks this computer has on Hyper-V switches, WSL's among them.
+fn hyperv_subnets() -> Result<Vec<(u32, u32)>> {
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = ptr::null_mut();
+    check(
+        unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) },
+        "无法读取网卡地址",
+    )?;
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    let mut subnets = Vec::new();
+    for row in rows {
+        let mut interface: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        interface.InterfaceLuid = row.InterfaceLuid;
+        if unsafe { GetIfEntry2(&mut interface) } != 0 {
+            continue;
+        }
+        let length = interface
+            .Description
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(interface.Description.len());
+        if String::from_utf16_lossy(&interface.Description[..length])
+            .starts_with("Hyper-V Virtual Ethernet Adapter")
+        {
+            let address =
+                Ipv4Addr::from(unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+            subnets.push(range((address, row.OnLinkPrefixLength)));
+        }
+    }
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(subnets)
+}
+
+/// Runs a script with the system's own PowerShell and modules, whatever the
+/// environment this elevated process inherited says.
+fn powershell(script: &str) -> Result<()> {
+    let mut buffer = [0u16; 260];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    ensure!(length > 0 && length < buffer.len(), "找不到系统文件夹");
+    let home =
+        PathBuf::from(OsString::from_wide(&buffer[..length])).join(r"WindowsPowerShell\v1.0");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\n{script}"
+    );
+    let encoded: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new(home.join("powershell.exe"))
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ])
+        .arg("-EncodedCommand")
+        .arg(BASE64.encode(encoded))
+        .env("PSModulePath", home.join("Modules"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("无法运行 PowerShell")?;
+    ensure!(
+        output.status.success(),
+        "无法设置 Hyper-V 防火墙：{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn hklm() -> RegKey {
@@ -820,6 +1116,54 @@ mod tests {
         assert!(program().unwrap().ends_with(r"HopLine\HopLine.exe"));
     }
 
+    #[test]
+    fn cuts_this_computers_switches_out_of_the_private_ranges() {
+        let ip = |text: &str| u32::from(text.parse::<Ipv4Addr>().unwrap());
+        let wsl = range(("172.26.100.9".parse().unwrap(), 20));
+        assert_eq!(wsl, (ip("172.26.96.0"), ip("172.26.111.255")));
+        let left = without(&PRIVATE_V4.map(range), &[wsl]);
+        assert!(left.contains(&(ip("172.16.0.0"), ip("172.26.95.255"))));
+        assert!(left.contains(&(ip("172.26.112.0"), ip("172.31.255.255"))));
+        assert!(left.contains(&(ip("10.0.0.0"), ip("10.255.255.255"))));
+        assert!(
+            !left
+                .iter()
+                .any(|&(first, last)| first <= ip("172.26.96.1") && ip("172.26.96.1") <= last)
+        );
+        // A hole at the edge, or covering a whole range, leaves no empty pieces.
+        assert_eq!(without(&[(5, 9)], &[(5, 6)]), [(7, 9)]);
+        assert_eq!(without(&[(5, 9)], &[(0, 20)]), []);
+        assert_eq!(without(&[(5, 9)], &[(10, 20)]), [(5, 9)]);
+    }
+
+    #[test]
+    fn halves_outrank_a_default_route_and_find_their_interfaces() {
+        assert!(HALVES.iter().all(|(_, bits)| *bits == 1));
+        assert_eq!(
+            HALVES
+                .iter()
+                .filter(|(address, _)| address.is_ipv4())
+                .count(),
+            2
+        );
+        assert!(loopback_luid().is_ok());
+        let row = route_row(loopback_luid().unwrap(), HALVES[1], DEAD_END_METRIC);
+        assert_eq!(
+            unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
+            [128, 0, 0, 0]
+        );
+        assert!(hyperv_subnets().is_ok());
+    }
+
+    #[test]
+    fn runs_the_system_powershell() {
+        assert!(
+            powershell("if ($PSVersionTable.PSVersion.Major -ge 5) { exit 0 } else { exit 1 }")
+                .is_ok()
+        );
+        assert!(powershell("exit 3").is_err());
+    }
+
     /// Needs an elevated prompt: `cargo test -- --ignored`. Cuts the network
     /// for a moment, then lifts the lock through the release path.
     #[test]
@@ -844,9 +1188,16 @@ mod tests {
         mark().unwrap();
         apply("203.0.113.7".parse().unwrap()).unwrap();
         assert!(marked());
+        let dead_end = route_row(loopback_luid().unwrap(), HALVES[0], DEAD_END_METRIC);
+        let routed = unsafe { GetIpForwardEntry2(&mut dead_end.clone()) } == 0;
         let blocked = !reach();
         let loopback = TcpStream::connect_timeout(&local, Duration::from_secs(3)).is_ok();
         drop(unlock);
+        assert!(routed, "the lock added no dead-end route");
+        assert!(
+            unsafe { GetIpForwardEntry2(&mut dead_end.clone()) } != 0,
+            "releasing left a dead-end route"
+        );
         assert!(blocked, "the lock let a connection out");
         assert!(loopback, "the lock closed loopback");
         assert!(!marked());

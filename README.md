@@ -19,6 +19,11 @@
 - 关闭前要先退出 Claude，再通过系统的管理员验证（macOS 输入密码，Windows 确认 UAC）。重启电脑会解锁。
 - 固定节点的地址必须是 IP，不能是域名。
 - Windows 上第一次开启时，HopLine 会把自己装进 `C:\Program Files\HopLine`，之后的管理员操作只运行这一份，普通权限改不了它。
-- Windows 上的锁还管不到 WSL2 和虚拟机（包括 Claude 桌面版 Cowork 用的虚拟机）：它们经 WinNAT 联网，绕过了 Windows 筛选平台。VPN 正常时它们也走固定节点，VPN 断开时可能用真实 IP 连出去。
+- Windows 上的锁也管住 WSL2：VPN 断开时它连不出去，开着时也不能直接查局域网里的 DNS。Claude 桌面版 Cowork 的虚拟机经主机上的 `cowork-svc.exe` 联网，本来就在锁里。其他 Hyper-V 虚拟机断网时同样连不出去，但能查局域网 DNS；桥接到物理网卡的虚拟机（Hyper-V 外部交换机、VMware、VirtualBox 桥接）管不到。
+- Windows 上开锁期间，HopLine 还会改两处系统设置，关闭 Claude 模式时会自动撤掉：
+  - 路由表里四条指向回环网卡的路由（`0.0.0.0/1`、`128.0.0.0/1`、`::/1`、`8000::/1`），重启后消失；
+  - Hyper-V 防火墙里的两条规则 `HopLine-ClaudeMode-WSL-DNS-TCP`、`-UDP`，重启后仍在。
+
+  如果没解锁就删掉了 HopLine，用管理员 PowerShell 运行 `Remove-NetFirewallHyperVRule -Name 'HopLine-*'` 删掉规则，再重启电脑。
 
 HopLine 不检查也不安装更新。内核随安装包提供，版本和 SHA-256 固定在 `scripts/upstream.json`。

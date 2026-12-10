@@ -52,19 +52,27 @@ macOS 版的 Claude 模式已经做好。你的任务是在 Windows 上做出同
 先不开锁测一遍作为对照，确认这些办法真的能查到真实 IP，再开锁重测。**所在网络的出口 IP 不能和节点出口相同**，否则测了也看不出差别。真实 IP 不要写进对话、日志或提交，只写“查到”或“没查到”。
 
 - [x] 绑定物理网卡访问网页、发 STUN、查 DNS、ping，全部失败
-- [ ] 在 WSL2 和虚拟机里重复上一条：**没过**。默认出口是节点，但 WSL2 仍能连路由器 DNS；TUN 断开后 WSL2 直接用真实 IP 连出去
+- [x] 在 WSL2 和虚拟机里重复上一条：WSL2 全部失败（查路由器 DNS 也失败，WSL 自带的解析正常）。Cowork 虚拟机经 `cowork-svc.exe` 联网，由主机的规则管住；没在虚拟机里实测
 - [x] 正常上网的出口是固定节点（IPv6 没法测：测试网络没有原生 IPv6）
 - [x] `taskkill /F` 杀掉 HopLine 窗口，VPN 不断
 - [x] 普通权限杀不掉提权进程和 `mihomo.exe`，也改不了程序文件
-- [x] 让 TUN 断开，立刻断网且不漏（Windows 本机；WSL2 见上）
+- [x] 让 TUN 断开，立刻断网且不漏（Windows 本机和 WSL2 都测过）
 - [x] Claude 开着时不能关闭（提权后拒绝解锁，锁还在）；取消 UAC 没测到：测试机 UAC 设成管理员不提示
 - [ ] macOS 和 Linux 的测试仍然通过：看 `hopline-windows` 分支的 CI
 
-### 还没解决：WSL2 和虚拟机
+### WSL2 和虚拟机怎么管的
 
-WSL2（NAT 模式）和 Hyper-V 虚拟机（包括 Claude 桌面版 Cowork 的虚拟机）经 HNS/VFP 和 WinNAT 联网，Windows 筛选平台的各层都看不到这些包：ALE、IPFORWARD、OUTBOUND/INBOUND_IPPACKET、OUTBOUND_TRANSPORT、vSwitch 的 INGRESS/EGRESS 层都试过，挡不住。Hyper-V 防火墙只登记了 WSL，没有 Cowork 的虚拟机。
+WSL2（NAT 模式）和 Hyper-V NAT 虚拟机经 HNS/VFP 和 WinNAT 联网，WFP 的各层都看不到这些包（ALE、IPFORWARD、OUTBOUND/INBOUND_IPPACKET、OUTBOUND_TRANSPORT、vSwitch 的 INGRESS/EGRESS 层都试过）。但 WinNAT 跟着本机的路由走，所以：
 
-可以接着试的方向：用 Hyper-V 防火墙（`New-NetFirewallHyperVRule`）给 WSL 加规则；把 WinNAT 的出口或路由改到 TUN；或者开锁时直接停掉 WSL 和这些虚拟机，并在它们运行时拒绝开锁。这项过了之前，Windows 版不合进 `main`。
+- 上锁时在回环网卡上加 `0.0.0.0/1`、`128.0.0.0/1`、`::/1`、`8000::/1` 四条死路（metric 9999）。它们比路由器的默认路由长一位，TUN 一断，虚拟机就无路可走。
+- Mihomo 用默认路由把流量引进 TUN，会被这些死路盖过，所以 worker 每次检查 TUN 时，给 TUN 也加上两条 IPv4 的 /1 路由（metric 0），赢过死路。
+- 局域网地址有自己的路由，WSL 能直接查路由器的 DNS，所以用 Hyper-V 防火墙给 WSL 加两条出站规则，挡住到私有地址的 53、853 端口，只放过本机在 Hyper-V 交换机上的网段（`dnsTunneling` 关掉时 WSL 的 DNS 走这里）。
+
+Claude 桌面版的 Cowork 虚拟机用 gvisor-tap-vsock，流量由主机上的 `cowork-svc.exe` 代发，本来就在 WFP 规则里。
+
+恢复：路由不持久，重启就没；Hyper-V 防火墙规则重启后还在，规则显示名里写了删除命令。正常解锁、再次上锁都会删掉旧规则。
+
+还管不到的：其他 Hyper-V 虚拟机能查局域网 DNS；桥接到物理网卡的虚拟机；WSL 关掉 Hyper-V 防火墙（`.wslconfig` 里 `firewall=false`）时也能查局域网 DNS；WSL 镜像网络模式没测过。
 
 ## 提交
 
