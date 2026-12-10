@@ -51,14 +51,20 @@ macOS 版的 Claude 模式已经做好。你的任务是在 Windows 上做出同
 
 先不开锁测一遍作为对照，确认这些办法真的能查到真实 IP，再开锁重测。**所在网络的出口 IP 不能和节点出口相同**，否则测了也看不出差别。真实 IP 不要写进对话、日志或提交，只写“查到”或“没查到”。
 
-- [ ] 绑定物理网卡访问网页、发 STUN、查 DNS、ping，全部失败
-- [ ] 在 WSL2 和虚拟机里重复上一条
-- [ ] 正常上网的出口是固定节点，IPv6 没有泄露
-- [ ] `taskkill /F` 杀掉 HopLine 窗口，VPN 不断
-- [ ] 普通权限杀不掉提权进程和 `mihomo.exe`，也改不了程序文件
-- [ ] 让 TUN 断开，立刻断网且不漏
-- [ ] Claude 开着时不能关闭；取消 UAC 后锁还在
-- [ ] macOS 和 Linux 的测试仍然通过
+- [x] 绑定物理网卡访问网页、发 STUN、查 DNS、ping，全部失败
+- [ ] 在 WSL2 和虚拟机里重复上一条：**没过**。默认出口是节点，但 WSL2 仍能连路由器 DNS；TUN 断开后 WSL2 直接用真实 IP 连出去
+- [x] 正常上网的出口是固定节点（IPv6 没法测：测试网络没有原生 IPv6）
+- [x] `taskkill /F` 杀掉 HopLine 窗口，VPN 不断
+- [x] 普通权限杀不掉提权进程和 `mihomo.exe`，也改不了程序文件
+- [x] 让 TUN 断开，立刻断网且不漏（Windows 本机；WSL2 见上）
+- [x] Claude 开着时不能关闭（提权后拒绝解锁，锁还在）；取消 UAC 没测到：测试机 UAC 设成管理员不提示
+- [ ] macOS 和 Linux 的测试仍然通过：看 `hopline-windows` 分支的 CI
+
+### 还没解决：WSL2 和虚拟机
+
+WSL2（NAT 模式）和 Hyper-V 虚拟机（包括 Claude 桌面版 Cowork 的虚拟机）经 HNS/VFP 和 WinNAT 联网，Windows 筛选平台的各层都看不到这些包：ALE、IPFORWARD、OUTBOUND/INBOUND_IPPACKET、OUTBOUND_TRANSPORT、vSwitch 的 INGRESS/EGRESS 层都试过，挡不住。Hyper-V 防火墙只登记了 WSL，没有 Cowork 的虚拟机。
+
+可以接着试的方向：用 Hyper-V 防火墙（`New-NetFirewallHyperVRule`）给 WSL 加规则；把 WinNAT 的出口或路由改到 TUN；或者开锁时直接停掉 WSL 和这些虚拟机，并在它们运行时拒绝开锁。这项过了之前，Windows 版不合进 `main`。
 
 ## 提交
 

@@ -1,38 +1,66 @@
-//! A fail-closed macOS firewall lock: outside the tunnel, only the chosen
-//! node, DHCP and the local network stay reachable. Only an explicit release
-//! (or a reboot) lifts it, so a crashed or closed app cannot leak the real IP.
-use anyhow::{Context, Result, bail, ensure};
+//! A fail-closed firewall lock: outside the tunnel, only the chosen node, DHCP
+//! and the local network stay reachable. Only an explicit release (or a
+//! reboot) lifts it, so a crashed or closed app cannot leak the real IP.
+//!
+//! macOS uses a pf anchor; Windows uses WFP filters (see `windows.rs`).
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+#[cfg(not(windows))]
 use std::{
     fs,
     io::Write,
-    net::IpAddr,
     path::Path,
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
+use std::{net::IpAddr, thread, time::Duration};
 
+#[cfg(windows)]
+#[path = "guard/windows.rs"]
+mod platform;
+#[cfg(windows)]
+use platform::load;
+#[cfg(windows)]
+pub use platform::{claude_running, follow_tunnel, install_and_run, launcher, program};
+
+/// Whether this platform has the lock, and with it Claude mode.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
+#[cfg(not(windows))]
 const ANCHOR: &str = "com.apple/250.HopLine";
 /// Lives in /var/run so that it disappears on reboot together with the rules.
+#[cfg(not(windows))]
 const MARKER: &str = "/var/run/hopline-guard";
 
 /// Names the worker that keeps the VPN up behind the lock.
+#[cfg(not(windows))]
 const OWNER: &str = "/var/run/hopline-guard.owner";
 
 pub fn locked() -> bool {
-    cfg!(target_os = "macos") && Path::new(MARKER).exists()
+    #[cfg(windows)]
+    {
+        platform::marked()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(target_os = "macos") && Path::new(MARKER).exists()
+    }
 }
 
 pub fn engage(server: IpAddr) -> Result<()> {
-    ensure!(cfg!(target_os = "macos"), "防火墙锁只支持 macOS");
+    ensure!(SUPPORTED, "防火墙锁只支持 macOS 和 Windows");
     let renewing = locked();
     if !renewing {
+        #[cfg(windows)]
+        platform::mark().context("无法记录防火墙锁状态")?;
+        #[cfg(not(windows))]
         fs::write(MARKER, "").context("无法记录防火墙锁状态")?;
     }
     let result = load(server, renewing).and_then(|()| take_over());
     if result.is_err() && !renewing {
         let _ = release();
     }
+    #[cfg(not(windows))]
     if result.is_ok() {
         seal("schg");
     }
@@ -51,13 +79,23 @@ pub fn running() -> bool {
 }
 
 fn owner() -> Option<u32> {
-    fs::read_to_string(OWNER).ok()?.trim().parse().ok()
+    #[cfg(windows)]
+    {
+        platform::owner()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read_to_string(OWNER).ok()?.trim().parse().ok()
+    }
 }
 
 /// Claims the lock and lets the previous worker wind down its tunnel.
 fn take_over() -> Result<()> {
     let this = std::process::id();
     let previous = owner().filter(|pid| *pid != this);
+    #[cfg(windows)]
+    platform::set_owner(this).context("无法记录防火墙锁状态")?;
+    #[cfg(not(windows))]
     fs::write(OWNER, this.to_string()).context("无法记录防火墙锁状态")?;
     if let Some(pid) = previous {
         for _ in 0..100 {
@@ -77,14 +115,14 @@ fn alive(pid: u32) -> bool {
         let reachable = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
         reachable || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        false
+        platform::alive(pid)
     }
 }
 
 /// Freezes the app while locked: its files run as root after the next prompt.
+#[cfg(not(windows))]
 fn seal(flag: &str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -100,6 +138,7 @@ fn seal(flag: &str) {
     }
 }
 
+#[cfg(not(windows))]
 fn load(server: IpAddr, renewing: bool) -> Result<()> {
     pfctl(&["-q", "-a", ANCHOR, "-f", "-"], &rules(server))?;
     if !renewing {
@@ -118,6 +157,18 @@ pub fn release() -> Result<()> {
     if !locked() {
         return Ok(());
     }
+    #[cfg(windows)]
+    {
+        platform::unload()
+    }
+    #[cfg(not(windows))]
+    {
+        release_pf()
+    }
+}
+
+#[cfg(not(windows))]
+fn release_pf() -> Result<()> {
     pfctl(&["-q", "-a", ANCHOR, "-F", "rules"], "")?;
     let token = fs::read_to_string(MARKER)?;
     if !token.is_empty() {
@@ -137,6 +188,7 @@ pub fn release_when_claude_quits() -> Result<()> {
 }
 
 /// Whether the Claude app or its command line is running.
+#[cfg(not(windows))]
 pub fn claude_running() -> bool {
     Command::new("/bin/ps")
         .args(["-axo", "comm="])
@@ -148,12 +200,14 @@ pub fn claude_running() -> bool {
         })
 }
 
+#[cfg(not(windows))]
 fn is_claude(executable: &str) -> bool {
     Path::new(executable.trim())
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("claude"))
 }
 
+#[cfg(not(windows))]
 fn token(output: &str) -> Option<&str> {
     let value = output
         .lines()
@@ -163,6 +217,7 @@ fn token(output: &str) -> Option<&str> {
     (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())).then_some(value)
 }
 
+#[cfg(not(windows))]
 fn rules(server: IpAddr) -> String {
     let family = if server.is_ipv4() { "inet" } else { "inet6" };
     let tunnels: Vec<_> = (0..64).map(|index| format!("utun{index}")).collect();
@@ -180,6 +235,7 @@ fn rules(server: IpAddr) -> String {
     )
 }
 
+#[cfg(not(windows))]
 fn pfctl(args: &[&str], input: &str) -> Result<String> {
     let mut child = Command::new("/sbin/pfctl")
         .args(args)
@@ -206,7 +262,7 @@ fn pfctl(args: &[&str], input: &str) -> Result<String> {
     Ok(text)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

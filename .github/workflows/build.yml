@@ -94,4 +94,4 @@ jobs:
           sha256sum HopLine-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \
-            --notes "Adds Claude mode on macOS: one switch connects a pinned node over TUN and locks the firewall so nothing leaves outside the tunnel. Removes in-app updates; install new versions by hand. macOS builds use ad-hoc signing."
+            --notes "Adds Claude mode on macOS and Windows: one switch connects a pinned node over TUN and locks the firewall so nothing leaves outside the tunnel. Removes in-app updates; install new versions by hand. macOS builds use ad-hoc signing."
