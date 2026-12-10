@@ -131,6 +131,11 @@ impl Tray {
         })
     }
 
+    /// Takes back a request to quit.
+    pub fn stay(&self) {
+        self.actions.exiting.store(false, Ordering::Relaxed);
+    }
+
     pub fn exiting(&self) -> bool {
         self.actions.exiting.load(Ordering::Relaxed)
     }
@@ -144,7 +149,11 @@ mod platform {
         menu::{Menu, MenuEvent, MenuItem},
     };
 
-    pub type Native = TrayIcon;
+    pub struct Native {
+        _tray: TrayIcon,
+        #[cfg(target_os = "macos")]
+        _menu: Menu,
+    }
 
     pub fn register(actions: &Actions) -> Result<Native> {
         let open = MenuItem::new("显示 HopLine", true, None);
@@ -168,14 +177,37 @@ mod platform {
         let actions = actions.clone();
         let open_id = open.id().clone();
         let exit_id = exit.id().clone();
+        // The stock Command+Q kills the process without asking the app.
+        #[cfg(target_os = "macos")]
+        let (main_menu, quit_id) = {
+            use tray_icon::menu::{PredefinedMenuItem, Submenu};
+            let quit = MenuItem::new("退出 HopLine", true, Some("Cmd+Q".parse()?));
+            let hide = PredefinedMenuItem::hide(Some("隐藏 HopLine"));
+            let app = Submenu::with_items(
+                "HopLine",
+                true,
+                &[&hide, &PredefinedMenuItem::separator(), &quit],
+            )?;
+            let menu = Menu::with_items(&[&app])?;
+            menu.init_for_nsapp();
+            (menu, quit.id().clone())
+        };
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == open_id {
                 actions.show();
             } else if event.id == exit_id {
                 actions.exit();
             }
+            #[cfg(target_os = "macos")]
+            if event.id == quit_id {
+                actions.exit();
+            }
         }));
-        Ok(tray)
+        Ok(Native {
+            _tray: tray,
+            #[cfg(target_os = "macos")]
+            _menu: main_menu,
+        })
     }
 }
 

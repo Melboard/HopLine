@@ -3,7 +3,10 @@ use base64::{Engine as _, engine::general_purpose};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, net::Ipv6Addr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr},
+};
 use url::{Host, Url};
 use uuid::Uuid;
 
@@ -22,6 +25,14 @@ pub struct Node {
     pub(crate) outbound: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) standard_uri: Option<String>,
+}
+
+impl Node {
+    /// The server address, when the node names an IP rather than a hostname.
+    pub fn server_ip(&self) -> Option<IpAddr> {
+        let server = self.outbound["server"].as_str()?;
+        server.trim_matches(['[', ']']).parse().ok()
+    }
 }
 
 type Query = HashMap<String, String>;

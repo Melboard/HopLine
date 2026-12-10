@@ -1,22 +1,15 @@
 use crate::{
     config::{Capture, Mode},
-    engine::{Action, Backend, Event},
-    install,
+    engine::{Action, Backend, Event, Profile},
+    guard,
     instance::Instance,
     links,
     store::{self, Settings},
     tray::{MainWindow, Tray},
-    update::{self, Update},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, *};
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::{OnceLock, mpsc},
-    thread,
-    time::Duration,
-};
+use std::{collections::HashSet, path::PathBuf, sync::OnceLock, time::Duration};
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -85,15 +78,13 @@ const SEGMENT_INSET: i8 = 3;
 const SEGMENT_HEIGHT: f32 = 27.0;
 const SELECTION_STATE_RADIUS: f32 = 20.0;
 
-pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
-    let startup = match store::data_dir().and_then(|dir| {
-        let _guard = install::launch_guard(&dir, update_attempt.as_deref())?;
-        Instance::claim(&dir).map(|owner| (dir, owner))
-    }) {
-        Ok((dir, Some(owner))) => Ok((dir, owner)),
-        Ok((_, None)) => return Ok(()),
-        Err(error) => Err(error),
-    };
+pub fn run() -> Result<()> {
+    let startup =
+        match store::data_dir().and_then(|dir| Instance::claim(&dir).map(|owner| (dir, owner))) {
+            Ok((dir, Some(owner))) => Ok((dir, owner)),
+            Ok((_, None)) => return Ok(()),
+            Err(error) => Err(error),
+        };
     let window = ViewportBuilder::default()
         .with_inner_size([980.0, 650.0])
         .with_min_inner_size([800.0, 530.0])
@@ -114,10 +105,7 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
             let app = startup.and_then(|(dir, owner)| App::open(cc, dir, owner));
-            Ok(Box::new(WindowApp {
-                app,
-                ready: update_attempt,
-            }))
+            Ok(Box::new(WindowApp { app }))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
@@ -125,7 +113,6 @@ pub fn run(update_attempt: Option<PathBuf>) -> Result<()> {
 
 struct WindowApp {
     app: Result<App>,
-    ready: Option<PathBuf>,
 }
 
 impl eframe::App for WindowApp {
@@ -134,18 +121,6 @@ impl eframe::App for WindowApp {
         match &mut self.app {
             Ok(app) => {
                 app.show(ctx);
-                // A first frame has completed by the next egui pass.
-                if ctx.cumulative_frame_nr() > 0
-                    && let Some(attempt) = self.ready.take()
-                {
-                    let root = app.settings_path.parent().expect("settings directory");
-                    match install::report_ready(root, &attempt) {
-                        Ok(()) => install::clean_helpers(root, Some(attempt)),
-                        Err(error) => app.error = Some(format!("无法确认更新完成。{error:#}")),
-                    }
-                } else if self.ready.is_some() {
-                    ctx.request_repaint();
-                }
             }
             Err(error) => {
                 CentralPanel::default().show(ctx, |ui| {
@@ -166,16 +141,6 @@ enum Page {
     Connection,
     Nodes,
     Settings,
-}
-
-enum UpdateState {
-    Idle,
-    Checking,
-    Current,
-    Available(Update),
-    Downloading,
-    Restarting,
-    Failed(String),
 }
 
 #[derive(Clone, Copy)]
@@ -219,10 +184,16 @@ struct App {
     testing: bool,
     import: Option<Import>,
     confirming: Option<String>,
+    /// The session is, or is becoming, a locked Claude session.
+    claude: bool,
+    /// The firewall lock is on, with or without a running session.
+    locked: bool,
+    /// The open closing dialog: when Claude was last looked for, and if it ran.
+    leaving_claude: Option<(f64, bool)>,
+    /// The node picked in the open dialog, and whether it is confirmed.
+    repinning: Option<(Option<String>, bool)>,
     sharing: HashSet<String>,
     copied_at: Option<f64>,
-    update: UpdateState,
-    update_job: Option<mpsc::Receiver<UpdateState>>,
 }
 
 #[derive(Default)]
@@ -247,8 +218,6 @@ impl App {
         let tray = Tray::new(window.clone()).ok();
         let reopen = window.clone();
         instance.listen(move || reopen.show())?;
-        let previous_failure = install::previous_failure(&dir);
-        install::clean_helpers(&dir, None);
         let mut app = Self {
             backend: Backend::spawn(dir, ctx.clone()),
             tray,
@@ -258,48 +227,57 @@ impl App {
             settings,
             page: Page::Connection,
             state: State::Offline,
-            error: previous_failure,
+            error: None,
             latency: None,
             testing: false,
             import: None,
             confirming: None,
+            claude: false,
+            locked: guard::locked(),
+            leaving_claude: None,
+            repinning: None,
             sharing: HashSet::new(),
             copied_at: None,
-            update: UpdateState::Idle,
-            update_job: None,
         };
-        if app.settings.connect_on_open {
-            app.connect();
-        }
-        if app.settings.check_updates_on_open {
-            app.check_update(ctx);
+        if app.settings.connect_on_open && !app.locked {
+            app.claude = !app.ordinary() && app.settings.claude_node().is_some();
+            if app.claude || app.ordinary() {
+                app.connect();
+            }
         }
         Ok(app)
     }
 
     fn show(&mut self, ctx: &egui::Context) {
         let palette = Palette::for_theme(ctx.theme());
-        if !matches!(self.update, UpdateState::Restarting)
-            && self.tray.as_ref().is_some_and(|tray| !tray.exiting())
+        if let Some(tray) = &self.tray
             && ctx.input(|input| input.viewport().close_requested())
         {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.window.hide();
-        }
-        if let Some(result) = self.update_job.as_ref().and_then(|job| job.try_recv().ok()) {
-            self.update = result;
-            self.update_job = None;
-            if matches!(self.update, UpdateState::Restarting) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
+            if !tray.exiting() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.window.hide();
+            } else if self.claude || self.locked {
+                // Close Claude mode first; its VPN would run on without a window.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                tray.stay();
+                self.window.show();
+                self.leave_claude();
             }
         }
+        self.locked = guard::locked();
         for event in self.backend.events.try_iter() {
             match event {
-                Event::Online(port) => self.state = State::Online(port),
-                Event::Offline => self.state = State::Offline,
+                Event::Online { port, guarded } => {
+                    self.state = State::Online(port);
+                    self.claude = guarded;
+                }
+                Event::Offline => {
+                    self.state = State::Offline;
+                    self.claude = false;
+                }
                 Event::Error(error) => {
                     self.state = State::Offline;
+                    self.claude = false;
                     self.error = Some(error);
                 }
                 Event::Latency(result) => {
@@ -347,6 +325,197 @@ impl App {
             });
         self.import_dialog(ctx);
         self.delete_dialog(ctx);
+        self.leave_claude_dialog(ctx);
+        self.claude_node_dialog(ctx);
+    }
+
+    /// Ordinary connection controls are off while busy or in Claude mode.
+    fn frozen(&self) -> bool {
+        self.state.busy() || self.claude || self.locked
+    }
+
+    /// Once a Claude node is chosen, Claude mode is the only way to connect
+    /// unless the settings ask for the ordinary one as well.
+    fn ordinary(&self) -> bool {
+        !cfg!(target_os = "macos")
+            || self.settings.show_ordinary
+            || self.settings.claude_node().is_none()
+    }
+
+    fn claude_card(&mut self, ui: &mut Ui) {
+        let palette = Palette::for_ui(ui);
+        let active = self.claude || self.locked;
+        let online = self.claude && self.state.online();
+        let busy = self.state.busy();
+        let detached = active && !online && !busy && guard::running();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.label(heading("Claude 模式", 14.0));
+                let (status, color) = match (online, active) {
+                    (true, _) => ("已开启，已锁定", palette.success),
+                    (_, true) if busy => (self.state.title(), palette.muted),
+                    (_, true) if detached => ("已开启，已锁定，在后台运行", palette.success),
+                    (_, true) => ("VPN 已断开，锁还开着", palette.error),
+                    _ => ("未开启", palette.muted),
+                };
+                ui.label(RichText::new(status).size(12.0).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ready = !busy && !self.testing;
+                    if active && !busy && button(ui, "关闭", false, ready).clicked() {
+                        self.leave_claude();
+                    }
+                    if online {
+                        self.test_button(ui);
+                    } else {
+                        let label = match (busy && active, active) {
+                            (true, _) => "请稍候…",
+                            (_, true) => "重新连接",
+                            _ => "开启",
+                        };
+                        let usable = ready && self.settings.claude_node().is_some();
+                        if button(ui, label, true, usable).clicked() {
+                            self.claude = true;
+                            self.connect();
+                        }
+                    }
+                });
+            });
+            if online {
+                self.latency_label(ui);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.label(heading("固定节点", 14.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(match self.settings.claude_node() {
+                        Some(node) => RichText::new(clipped_name(&node.label)).size(13.0),
+                        None => quiet("还没有，请到「设置」里选"),
+                    });
+                });
+            });
+            ui.label(quiet(if detached {
+                "HopLine 的窗口被关过，但 VPN 和锁一直开着。不用管它；要换节点或测速才需要重新连接。"
+            } else if active && !online && !busy {
+                "现在没有网络，这样真实 IP 才不会漏出去。重新连接，或关闭 Claude 模式。"
+            } else if active && matches!(self.state, State::Connecting) {
+                "正在等待管理员授权。"
+            } else {
+                "自动打开 TUN 和防火墙锁，全部流量走固定节点。VPN 一断就断网。"
+            }));
+        });
+        ui.add_space(12.0);
+    }
+
+    fn test_button(&mut self, ui: &mut Ui) {
+        let label = if self.testing {
+            "测试中…"
+        } else {
+            "测试节点"
+        };
+        if button(ui, label, false, !self.testing).clicked() {
+            self.testing = true;
+            self.latency = None;
+            self.dispatch(Action::Test);
+        }
+    }
+
+    fn latency_label(&self, ui: &mut Ui) {
+        let palette = Palette::for_ui(ui);
+        match &self.latency {
+            Some(Ok(ms)) => {
+                ui.label(
+                    RichText::new(format!("节点可达 · {ms} ms"))
+                        .color(palette.success)
+                        .size(11.0),
+                );
+            }
+            Some(Err(error)) => {
+                ui.label(RichText::new(error).color(palette.error).size(11.0));
+            }
+            None => {}
+        }
+    }
+
+    fn claude_node_dialog(&mut self, ctx: &egui::Context) {
+        let Some((mut chosen, mut sure)) = self.repinning.take() else {
+            return;
+        };
+        let response = Modal::new(Id::new("claude-node"))
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(heading("更换 Claude 节点", 22.0));
+                ui.label(quiet("换了以后，Claude 看到的 IP 就不再是现在这个节点的。"));
+                ui.add_space(8.0);
+                for node in &self.settings.nodes {
+                    let id = Some(node.id.clone());
+                    if ui
+                        .radio_value(&mut chosen, id, clipped_name(&node.label))
+                        .changed()
+                    {
+                        sure = false;
+                    }
+                }
+                ui.add_space(8.0);
+                ui.checkbox(&mut sure, "我确定要换节点");
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let changed = chosen.is_some() && chosen != self.settings.claude_node;
+                    if button(ui, "更换", true, sure && changed).clicked() {
+                        let mut next = self.settings.clone();
+                        next.claude_node = chosen.clone();
+                        return self.commit(next, false);
+                    }
+                    button(ui, "取消", false, true).clicked()
+                })
+                .inner
+            });
+        if !response.inner && !response.should_close() {
+            self.repinning = Some((chosen, sure));
+        }
+    }
+
+    fn leave_claude_dialog(&mut self, ctx: &egui::Context) {
+        let Some((checked, mut running)) = self.leaving_claude else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        if now - checked >= 1.0 {
+            running = guard::claude_running();
+            self.leaving_claude = Some((now, running));
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let response = Modal::new(Id::new("leave-claude"))
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(heading("关闭 Claude 模式", 22.0));
+                ui.label(quiet(if running {
+                    "Claude 还开着，现在不能关。请切到 Claude 按 Command+Q 退出，退出后这里会自动变成可以关闭。"
+                } else {
+                    "Claude 已退出。关闭会断开 VPN 并解锁，需要输入 Mac 密码。"
+                }));
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "关闭并解锁", true, !running).clicked() {
+                        self.state = State::Disconnecting;
+                        self.error = None;
+                        self.dispatch(Action::Disconnect);
+                        return true;
+                    }
+                    button(ui, "取消", false, true).clicked()
+                })
+                .inner
+            });
+        if response.inner || response.should_close() {
+            self.leaving_claude = None;
+        }
+    }
+
+    fn leave_claude(&mut self) {
+        self.leaving_claude = Some((f64::NEG_INFINITY, true));
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -379,9 +548,16 @@ impl App {
     }
 
     fn connection(&mut self, ui: &mut Ui) {
-        let palette = Palette::for_ui(ui);
         ui.label(heading("连接", 21.0));
         ui.add_space(13.0);
+        if cfg!(target_os = "macos") {
+            self.claude_card(ui);
+        }
+        // A running ordinary session keeps its controls so it can be stopped.
+        let offered = self.ordinary() && !self.locked;
+        if self.claude || !(offered || self.state.online() || self.state.busy()) {
+            return;
+        }
         let mut next = self.settings.clone();
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -396,19 +572,7 @@ impl App {
                 if let State::Online(port) = self.state {
                     ui.label(quiet(format!("127.0.0.1:{port}")));
                 }
-                match &self.latency {
-                    Some(Ok(ms)) => {
-                        ui.label(
-                            RichText::new(format!("节点可达 · {ms} ms"))
-                                .color(palette.success)
-                                .size(11.0),
-                        );
-                    }
-                    Some(Err(error)) => {
-                        ui.label(RichText::new(error).color(palette.error).size(11.0));
-                    }
-                    None => {}
-                }
+                self.latency_label(ui);
             } else if matches!(self.state, State::Connecting)
                 && self.settings.capture == Capture::Tun
             {
@@ -507,16 +671,7 @@ impl App {
                 self.state = State::Disconnecting;
                 self.dispatch(Action::Disconnect);
             }
-            let test = if self.testing {
-                "测试中…"
-            } else {
-                "测试节点"
-            };
-            if button(ui, test, false, !self.testing).clicked() {
-                self.testing = true;
-                self.latency = None;
-                self.dispatch(Action::Test);
-            }
+            self.test_button(ui);
         } else {
             let label = if self.state.busy() {
                 "请稍候…"
@@ -574,6 +729,8 @@ impl App {
             return;
         }
         let mut next = self.settings.clone();
+        let editable = !self.frozen() && !self.testing;
+        let ordinary = self.ordinary();
         for node in &self.settings.nodes {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -596,24 +753,34 @@ impl App {
                         );
                         ui.add_sized(
                             [250.0, 18.0],
-                            Label::new(quiet(format!("{}  ·  {}", node.protocol, node.endpoint)))
-                                .truncate()
-                                .halign(Align::Min),
+                            Label::new(quiet(format!(
+                                "{}{}  ·  {}",
+                                if next.claude_node.as_ref() == Some(&node.id) {
+                                    "Claude 固定节点  ·  "
+                                } else {
+                                    ""
+                                },
+                                node.protocol,
+                                node.endpoint
+                            )))
+                            .truncate()
+                            .halign(Align::Min),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, "删除", false, !self.state.busy() && !self.testing).clicked()
-                        {
+                        let pinned = next.claude_node.as_ref() == Some(&node.id);
+                        if button(ui, "删除", false, editable && !pinned).clicked() {
                             self.confirming = Some(node.id.clone());
                         }
                         let current = next.selected.as_ref() == Some(&node.id);
-                        if button(
-                            ui,
-                            if current { "当前节点" } else { "选用" },
-                            false,
-                            !current && !self.state.busy() && !self.testing,
-                        )
-                        .clicked()
+                        if ordinary
+                            && button(
+                                ui,
+                                if current { "当前节点" } else { "选用" },
+                                false,
+                                !current && editable,
+                            )
+                            .clicked()
                         {
                             next.selected = Some(node.id.clone());
                         }
@@ -649,17 +816,42 @@ impl App {
     }
 
     fn preferences(&mut self, ui: &mut Ui) {
-        let palette = Palette::for_ui(ui);
         ui.label(heading("设置", 21.0));
         ui.add_space(13.0);
         let mut next = self.settings.clone();
         card(ui, |ui| {
-            settings_toggle(ui, "打开时连接上次节点", &mut next.connect_on_open);
-            ui.add_space(9.0);
-            settings_toggle(ui, "打开时检查更新", &mut next.check_updates_on_open);
+            let on_open = if self.ordinary() {
+                "打开时连接上次节点"
+            } else {
+                "打开时自动开启 Claude 模式"
+            };
+            settings_toggle(ui, on_open, &mut next.connect_on_open);
+            if cfg!(target_os = "macos") {
+                ui.add_space(9.0);
+                settings_toggle(
+                    ui,
+                    "显示普通模式（可选其他节点，不锁定）",
+                    &mut next.show_ordinary,
+                );
+                ui.add_space(9.0);
+                ui.horizontal(|ui| {
+                    ui.set_height(48.0);
+                    ui.label(heading("Claude 固定节点", 14.0));
+                    ui.label(quiet(
+                        self.settings
+                            .claude_node()
+                            .map_or("还没有选".into(), |node| clipped_name(&node.label)),
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, "更换…", false, !self.frozen()).clicked() {
+                            self.repinning = Some((self.settings.claude_node.clone(), false));
+                        }
+                    });
+                });
+            }
         });
         if next.connect_on_open != self.settings.connect_on_open
-            || next.check_updates_on_open != self.settings.check_updates_on_open
+            || next.show_ordinary != self.settings.show_ordinary
         {
             self.commit(next, false);
         }
@@ -671,41 +863,7 @@ impl App {
                     format!("版本  {}", env!("CARGO_PKG_VERSION")),
                     14.0,
                 ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    match &self.update {
-                        UpdateState::Checking => {
-                            ui.label(quiet("正在检查…"));
-                        }
-                        UpdateState::Downloading => {
-                            ui.label(quiet("正在下载并准备安装…"));
-                        }
-                        UpdateState::Available(update) => {
-                            let install = button(ui, "更新并重启", true, true).clicked();
-                            ui.label(quiet(format!("有新版本 {}", update.version)));
-                            if install {
-                                self.install_update(ui.ctx(), update.clone());
-                            }
-                        }
-                        UpdateState::Restarting => {
-                            ui.label(quiet("正在安装并重启…"));
-                        }
-                        _ => {
-                            if button(ui, "检查更新", false, true).clicked() {
-                                self.check_update(ui.ctx());
-                            }
-                        }
-                    }
-                });
             });
-            match &self.update {
-                UpdateState::Current => {
-                    ui.label(quiet("已是最新版本。"));
-                }
-                UpdateState::Failed(error) => {
-                    ui.label(RichText::new(error).size(12.0).color(palette.error));
-                }
-                _ => {}
-            }
         });
         ui.add_space(11.0);
         ui.label(
@@ -713,52 +871,6 @@ impl App {
                 .size(11.0)
                 .weak(),
         );
-    }
-
-    fn release_proxy(&self) -> Option<u16> {
-        if let State::Online(port) = self.state
-            && self.settings.capture == Capture::System
-        {
-            Some(port)
-        } else {
-            None
-        }
-    }
-
-    fn check_update(&mut self, ctx: &egui::Context) {
-        let proxy = self.release_proxy();
-        self.update = UpdateState::Checking;
-        self.start_update_job(ctx, move || match update::check(proxy) {
-            Ok(Some(update)) => UpdateState::Available(update),
-            Ok(None) => UpdateState::Current,
-            Err(error) => UpdateState::Failed(format!("无法检查更新。{error:#}")),
-        });
-    }
-
-    fn install_update(&mut self, ctx: &egui::Context, update: Update) {
-        let Some(root) = self.settings_path.parent().map(PathBuf::from) else {
-            return;
-        };
-        let proxy = self.release_proxy();
-        self.update = UpdateState::Downloading;
-        self.start_update_job(ctx, move || match install::prepare(&update, &root, proxy) {
-            Ok(()) => UpdateState::Restarting,
-            Err(error) => UpdateState::Failed(format!("无法准备更新。{error:#}")),
-        });
-    }
-
-    fn start_update_job(
-        &mut self,
-        ctx: &egui::Context,
-        work: impl FnOnce() -> UpdateState + Send + 'static,
-    ) {
-        let (sender, receiver) = mpsc::channel();
-        self.update_job = Some(receiver);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = sender.send(work());
-            ctx.request_repaint();
-        });
     }
 
     fn import_dialog(&mut self, ctx: &egui::Context) {
@@ -875,16 +987,26 @@ impl App {
     }
 
     fn connect(&mut self) {
-        if let Some(node) = self.settings.node() {
-            let node = Box::new(node.clone());
+        let profile = if self.claude {
+            self.settings.claude_node().map(|node| Profile {
+                node: node.clone(),
+                mode: Mode::Global,
+                capture: Capture::Tun,
+                guarded: true,
+            })
+        } else {
+            self.settings.node().map(|node| Profile {
+                node: node.clone(),
+                mode: self.settings.mode,
+                capture: self.settings.capture,
+                guarded: false,
+            })
+        };
+        if let Some(profile) = profile {
             self.state = State::Connecting;
             self.latency = None;
             self.error = None;
-            self.dispatch(Action::Connect(
-                node,
-                self.settings.mode,
-                self.settings.capture,
-            ));
+            self.dispatch(Action::Connect(Box::new(profile)));
         }
     }
 
@@ -896,7 +1018,7 @@ impl App {
         self.settings = settings;
         self.error = None;
         if reconfigure && self.state.online() {
-            if self.settings.node().is_some() {
+            if self.claude || self.settings.node().is_some() {
                 self.connect();
             } else {
                 self.state = State::Disconnecting;
@@ -1062,7 +1184,7 @@ fn theme_style(theme: Theme) -> Style {
     style.visuals.override_text_color = Some(palette.text);
     style.visuals.weak_text_color = Some(palette.muted);
     style.visuals.selection.bg_fill = palette.selected;
-    style.visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
     let widgets = &mut style.visuals.widgets;
     for (widget, fill) in [
         (&mut widgets.noninteractive, palette.panel),

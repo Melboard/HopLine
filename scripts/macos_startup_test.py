@@ -2,8 +2,6 @@
 
 import json
 import os
-import shutil
-import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,55 +38,6 @@ def wait_for_window(probe, process, visible):
         time.sleep(0.1)
     raise RuntimeError(f"Expected HopLine window visibility to be {visible}")
 
-
-
-def verify_update_restart(root, bundle, data, env, probe):
-    target = root / "Installed HopLine.app"
-    stage = root / "update-stage"
-    stage.mkdir()
-    incoming = stage / "incoming"
-    subprocess.run(["/usr/bin/ditto", bundle, target], check=True)
-    subprocess.run(["/usr/bin/ditto", bundle, incoming], check=True)
-    new_inode = incoming.stat().st_ino
-    relative_executable = Path("Contents/MacOS/HopLine")
-    exe = target / relative_executable
-    attempt = data / "updates" / "restart-smoke"
-    attempt.mkdir(parents=True)
-    helper = attempt / "HopLine"
-    shutil.copy2(exe, helper)
-    (attempt / "install.json").write_text(json.dumps({
-        "exe": str(exe), "target": str(target), "stage": str(stage),
-        "files": [], "parent": os.getpid(),
-    }))
-
-    def installed_processes():
-        processes = subprocess.check_output(["ps", "-ax", "-o", "pid=,command="], text=True)
-        for line in processes.splitlines():
-            pid, command = line.split(maxsplit=1)
-            if command.startswith(f"{exe} --update-ready "):
-                yield int(pid)
-
-    try:
-        result = subprocess.run(
-            [helper, "--install-update", attempt], env=env, capture_output=True, text=True, timeout=65,
-        )
-        if result.returncode:
-            raise RuntimeError(f"Update helper failed: {result.stderr}")
-        if target.stat().st_ino != new_inode or stage.exists():
-            raise RuntimeError("Update did not swap to the new app and remove its backup")
-        for pid in installed_processes():
-            check = subprocess.run([probe, "visible", str(pid)], check=False, timeout=5)
-            if check.returncode == 0:
-                print("Signed DMG: update replaced the installed bundle and restarted with a visible window")
-                break
-        else:
-            raise RuntimeError("Updated application has no visible window")
-    finally:
-        for pid in installed_processes():
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
 
 def main():
     images = list(Path("dist").glob("HopLine-*-macos-*.dmg"))
@@ -147,7 +96,6 @@ def main():
                     if primary.poll() is None:
                         primary.terminate()
                         primary.wait(timeout=6)
-            verify_update_restart(root, mount / "HopLine.app", endpoints[0].parent, env, probe)
         finally:
             subprocess.run(["hdiutil", "detach", str(mount)], check=True)
 

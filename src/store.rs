@@ -20,7 +20,11 @@ pub struct Settings {
     pub mode: Mode,
     pub capture: Capture,
     pub connect_on_open: bool,
-    pub check_updates_on_open: bool,
+    /// The node Claude mode always connects to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_node: Option<String>,
+    /// Offer connections outside Claude mode.
+    pub show_ordinary: bool,
 }
 
 impl Settings {
@@ -28,6 +32,12 @@ impl Settings {
         self.nodes
             .iter()
             .find(|node| Some(&node.id) == self.selected.as_ref())
+    }
+
+    pub fn claude_node(&self) -> Option<&Node> {
+        self.nodes
+            .iter()
+            .find(|node| Some(&node.id) == self.claude_node.as_ref())
     }
 }
 

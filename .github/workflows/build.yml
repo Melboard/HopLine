@@ -61,12 +61,6 @@ jobs:
       - name: Package
         shell: bash
         run: python scripts/package.py package "${{ matrix.target }}" --binary "${{ matrix.bin }}" --tag "$RELEASE_TAG"
-      - name: Test installing and rolling back the packaged update
-        shell: bash
-        run: |
-          for package in dist/HopLine-*; do
-            HOPLINE_TEST_UPDATE_PACKAGE="$package" cargo +stable test --locked install::tests
-          done
       - name: Launch and reopen packaged macOS app
         if: runner.os == 'macOS'
         run: python scripts/macos_startup_test.py
@@ -100,4 +94,4 @@ jobs:
           sha256sum HopLine-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" HopLine-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "HopLine $RELEASE_TAG" \
-            --notes "Fixes traffic through VLESS REALITY nodes that require X25519MLKEM768. Existing nodes prefer the hybrid handshake and can fall back to the legacy handshake. The connection screen now distinguishes a running local proxy from a successful node test. macOS builds use ad-hoc signing."
+            --notes "Adds Claude mode on macOS: one switch connects a pinned node over TUN and locks the firewall so nothing leaves outside the tunnel. Removes in-app updates; install new versions by hand. macOS builds use ad-hoc signing."

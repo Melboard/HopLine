@@ -1,5 +1,6 @@
 use crate::{
     config::{self, Capture, Mode},
+    guard,
     links::{CORE_NODE, Node},
     store, sysproxy,
 };
@@ -10,7 +11,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -28,6 +29,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 const LOOPBACK: &str = "127.0.0.1:0";
 
+// Orders the app sends to its worker.
+const STOP: u8 = b'q';
+const LOCK: u8 = b'l';
+
 #[derive(Serialize, Deserialize)]
 struct Launch {
     capture: Capture,
@@ -35,24 +40,50 @@ struct Launch {
     port: u16,
     secret: String,
     journal: PathBuf,
+    /// Lock the firewall to this server for as long as the session runs.
+    #[serde(default)]
+    guard: Option<IpAddr>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Ready,
+    Locked,
     Stopped,
     Error(String),
 }
 
+pub struct Profile {
+    pub node: Node,
+    pub mode: Mode,
+    pub capture: Capture,
+    /// Keep all other traffic off the network until the user disconnects.
+    pub guarded: bool,
+}
+
+impl Profile {
+    fn guard(&self) -> Result<Option<IpAddr>> {
+        if !self.guarded {
+            return Ok(None);
+        }
+        // Resolving a hostname would itself need DNS outside the tunnel.
+        let server = self.node.server_ip();
+        Ok(Some(
+            server.context("Claude 模式的节点地址必须是 IP，不能是域名")?,
+        ))
+    }
+}
+
 pub enum Action {
-    Connect(Box<Node>, Mode, Capture),
+    Connect(Box<Profile>),
+    /// Stop the session and lift the firewall lock, if there is one.
     Disconnect,
     Test,
     Shutdown,
 }
 
 pub enum Event {
-    Online(u16),
+    Online { port: u16, guarded: bool },
     Offline,
     Error(String),
     Latency(Result<u64, String>),
@@ -101,42 +132,89 @@ impl Backend {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match action {
-                    Action::Connect(node, mode, capture) => {
-                        if let Some(running) = &session
-                            && running.launch.capture == capture
+                    Action::Connect(profile) => {
+                        let guard = match profile.guard() {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                notify(Event::Error(format!("{error:#}")));
+                                if let Some(running) = &session {
+                                    notify(running.online());
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(running) = &mut session
+                            && running.launch.capture == profile.capture
+                            && (guard.is_some() || running.launch.guard.is_none())
                             && !running.disconnected()
                         {
-                            match running.reload(&node, mode) {
-                                Ok(()) => {
-                                    notify(Event::Online(running.launch.port));
-                                    continue;
-                                }
+                            let switched = guard
+                                .map_or(Ok(()), |server| running.lock(server))
+                                .and_then(|()| running.reload(&profile.node, profile.mode));
+                            match switched {
+                                Ok(()) => notify(running.online()),
                                 Err(error) => {
                                     if let Some(mut running) = session.take() {
                                         let _ = running.stop();
                                     }
                                     notify(Event::Error(format!("切换配置失败。{error:#}")));
-                                    continue;
+                                }
+                            }
+                            continue;
+                        }
+                        // A guarded session locks the firewall before the old
+                        // proxy goes away, so nothing connects directly meanwhile.
+                        let mut previous = session.take();
+                        if guard.is_none()
+                            && let Some(mut running) = previous.take()
+                            && let Err(error) = running.stop()
+                        {
+                            notify(Event::Error(format!("{error:#}")));
+                            continue;
+                        }
+                        let started = (|| {
+                            if previous.is_none() {
+                                sysproxy::recover(&journal)?;
+                            }
+                            Session::start(&dir, &profile, guard, &worker_cancelled)
+                        })();
+                        match started {
+                            Ok(running) => {
+                                if let Some(mut previous) = previous
+                                    && let Err(error) = previous.stop()
+                                {
+                                    notify(Event::Error(format!("{error:#}")));
+                                }
+                                notify(running.online());
+                                session = Some(running);
+                            }
+                            Err(error) => {
+                                notify(Event::Error(format!("{error:#}")));
+                                session = previous.filter(|running| !running.disconnected());
+                                if let Some(running) = &session {
+                                    notify(running.online());
                                 }
                             }
                         }
-                        let previous = session.take().map_or(Ok(()), |mut running| running.stop());
-                        let started = previous.and_then(|()| {
-                            sysproxy::recover(&journal)?;
-                            Session::start(&dir, &node, mode, capture, &worker_cancelled)
-                        });
-                        match started {
-                            Ok(running) => {
-                                notify(Event::Online(running.launch.port));
-                                session = Some(running);
-                            }
-                            Err(error) => notify(Event::Error(format!("{error:#}"))),
-                        }
                     }
                     Action::Disconnect => {
-                        match session.take().map_or(Ok(()), |mut running| running.stop()) {
+                        let unlocked = if guard::locked() {
+                            release_guard(&worker_cancelled)
+                        } else {
+                            Ok(())
+                        };
+                        // Without the password the session carries on untouched.
+                        let result = unlocked.and_then(|()| {
+                            session.take().map_or(Ok(()), |mut running| running.stop())
+                        });
+                        match result {
                             Ok(()) => notify(Event::Offline),
-                            Err(error) => notify(Event::Error(format!("{error:#}"))),
+                            Err(error) => {
+                                notify(Event::Error(format!("{error:#}")));
+                                if let Some(running) = &session {
+                                    notify(running.online());
+                                }
+                            }
                         }
                     }
                     Action::Test => {
@@ -181,11 +259,11 @@ struct Session {
 impl Session {
     fn start(
         dir: &Path,
-        node: &Node,
-        mode: Mode,
-        capture: Capture,
+        profile: &Profile,
+        guard: Option<IpAddr>,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
+        let capture = profile.capture;
         let folder = tempfile::Builder::new()
             .prefix("session-")
             .tempdir_in(dir)?;
@@ -219,10 +297,11 @@ impl Session {
             port: mixed.local_addr()?.port(),
             secret: Uuid::new_v4().simple().to_string(),
             journal: dir.join("system-proxy.json"),
+            guard,
         };
         let rendered = config::render(
-            node,
-            mode,
+            &profile.node,
+            profile.mode,
             capture,
             launch.controller,
             launch.port,
@@ -301,7 +380,14 @@ impl Session {
                 Ok(session)
             }
             Reply::Error(error) => bail!("{error}"),
-            Reply::Stopped => bail!("代理进程提前退出"),
+            Reply::Stopped | Reply::Locked => bail!("代理进程提前退出"),
+        }
+    }
+
+    fn online(&self) -> Event {
+        Event::Online {
+            port: self.launch.port,
+            guarded: self.launch.guard.is_some(),
         }
     }
 
@@ -310,19 +396,44 @@ impl Session {
         !matches!(self.stream.peek(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
     }
 
+    /// Locks the firewall of a running TUN session without another prompt.
+    fn lock(&mut self, server: IpAddr) -> Result<()> {
+        if self.launch.guard == Some(server) {
+            return Ok(());
+        }
+        store::write(&self.folder.path().join("guard.json"), &server)?;
+        self.stream.set_nonblocking(false)?;
+        self.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        self.stream.write_all(&[LOCK])?;
+        match read_reply(&mut self.stream)? {
+            Reply::Locked => {}
+            Reply::Error(error) => bail!("{error}"),
+            Reply::Ready | Reply::Stopped => bail!("防火墙锁没有生效"),
+        }
+        self.stream.set_nonblocking(true)?;
+        self.launch.guard = Some(server);
+        Ok(())
+    }
+
+    /// A firewall lock outlives the session on purpose; see `release_guard`.
     fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
         self.stopped = true;
+        if self.launch.guard.is_some() && guard::locked() {
+            // The worker stays until the lock is lifted or a new one takes over.
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         let result = (|| -> Result<()> {
             self.stream.set_nonblocking(false)?;
             self.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let _ = self.stream.write_all(b"q");
+            let _ = self.stream.write_all(&[STOP]);
             match read_reply(&mut self.stream)? {
                 Reply::Stopped => Ok(()),
                 Reply::Error(error) => bail!("{error}"),
-                Reply::Ready => bail!("等待代理进程退出失败"),
+                Reply::Ready | Reply::Locked => bail!("等待代理进程退出失败"),
             }
         })();
         let _ = self.stream.shutdown(Shutdown::Both);
@@ -461,6 +572,9 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
         "mihomo"
     });
     ensure!(executable.is_file(), "安装包中缺少 Mihomo 内核");
+    if let Some(server) = launch.guard {
+        guard::engage(server)?;
+    }
     let mut command = Command::new(executable);
     command
         .args(["-d", ".", "-f", "config.yaml"])
@@ -506,8 +620,9 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
             break;
         }
         ensure!(Instant::now() < deadline, "等待 Mihomo 就绪超时");
-        if !lease_active(stream)? {
-            return Ok(());
+        match next_order(stream)? {
+            None | Some(LOCK) => {}
+            Some(_) => return Ok(()),
         }
     }
     let proxy = if launch.capture == Capture::System {
@@ -515,12 +630,41 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
     } else {
         None
     };
-    send_reply(stream, Reply::Ready)?;
+    // These name the core's control secret, which could switch the tunnel off.
+    for name in ["launch.json", "config.yaml"] {
+        let _ = fs::remove_file(folder.join(name));
+    }
+    let mut guarded = launch.guard.is_some();
+    let ready = send_reply(stream, Reply::Ready);
+    if !guarded {
+        ready?;
+    }
     let result = loop {
-        match lease_active(stream) {
-            Ok(true) if !core.exited()? => {}
-            Ok(true) => break Err(anyhow::anyhow!("Mihomo 已退出，代理已停止")),
-            Ok(false) => break Ok(()),
+        match next_order(stream) {
+            // A locked VPN outlives the app, so killing the app changes nothing.
+            Ok(Some(STOP)) | Err(_) if guarded && guard::held() && !core.exited()? => {
+                thread::sleep(TICK);
+            }
+            Ok(None) if guarded && !guard::held() => break Ok(()),
+            Ok(None) if !core.exited()? => {}
+            Ok(None) => break Err(anyhow::anyhow!("Mihomo 已退出，代理已停止")),
+            Ok(Some(LOCK)) => {
+                let locked = store::read(&folder.join("guard.json"))
+                    .and_then(|server| server.context("防火墙锁参数缺失"))
+                    .and_then(guard::engage);
+                guarded |= locked.is_ok();
+                let sent = send_reply(
+                    stream,
+                    match locked {
+                        Ok(()) => Reply::Locked,
+                        Err(error) => Reply::Error(format!("{error:#}")),
+                    },
+                );
+                if !guarded {
+                    sent?;
+                }
+            }
+            Ok(Some(_)) => break Ok(()),
             Err(error) => break Err(error),
         }
     };
@@ -531,21 +675,47 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
     result
 }
 
-fn lease_active(stream: &mut TcpStream) -> Result<bool> {
+/// Waits one tick for an order. A vanished app counts as a plain stop, which
+/// leaves any firewall lock in place.
+fn next_order(stream: &mut TcpStream) -> Result<Option<u8>> {
     let mut byte = [0];
     match stream.read(&mut byte) {
-        Ok(0) => Ok(false),
-        Ok(_) => Ok(byte != *b"q"),
+        Ok(0) => Ok(Some(STOP)),
+        Ok(_) => Ok(Some(byte[0]).filter(|order| [STOP, LOCK].contains(order))),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            Ok(true)
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Lifts the lock once macOS has asked for an administrator password.
+fn release_guard(cancelled: &AtomicBool) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let Some(mut child) = elevated(&exe, &[OsStr::new("--release-guard")])? else {
+        bail!("防火墙锁只支持 macOS");
+    };
+    while child.try_wait()?.is_none() {
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("解锁已取消");
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    if guard::locked() {
+        bail!(if guard::claude_running() {
+            "Claude 还开着，所以没有解锁。请先按 Command+Q 退出 Claude"
+        } else {
+            "没有输入正确的密码，所以没有解锁"
+        });
+    }
+    Ok(())
 }
 
 struct Core<'a> {
@@ -713,6 +883,7 @@ mod tests {
             port: mixed.local_addr().unwrap().port(),
             secret: Uuid::new_v4().to_string(),
             journal: PathBuf::new(),
+            guard: None,
         }
     }
 
@@ -740,6 +911,39 @@ mod tests {
         let mut stream = authenticate_worker(stream, &token).unwrap().unwrap();
         assert!(matches!(read_reply(&mut stream).unwrap(), Reply::Ready));
         child.join().unwrap();
+    }
+
+    #[test]
+    fn a_vanished_app_stops_the_worker_without_unlocking() {
+        let listener = TcpListener::bind(LOOPBACK).unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut worker, _) = listener.accept().unwrap();
+        worker.set_read_timeout(Some(TICK)).unwrap();
+        assert_eq!(next_order(&mut worker).unwrap(), None);
+        app.write_all(b"?l").unwrap();
+        assert_eq!(next_order(&mut worker).unwrap(), None);
+        assert_eq!(next_order(&mut worker).unwrap(), Some(LOCK));
+        drop(app);
+        assert_eq!(next_order(&mut worker).unwrap(), Some(STOP));
+    }
+
+    #[test]
+    fn guarded_profiles_need_an_ip_server() {
+        let profile = |link: &str, guarded| Profile {
+            node: crate::links::parse(link).unwrap(),
+            mode: Mode::Global,
+            capture: Capture::Tun,
+            guarded,
+        };
+        let by_ip = profile("hy2://test@203.0.113.7:443", true);
+        assert_eq!(by_ip.guard().unwrap(), Some("203.0.113.7".parse().unwrap()));
+        assert!(profile("hy2://test@example.org:443", true).guard().is_err());
+        assert_eq!(
+            profile("hy2://test@example.org:443", false)
+                .guard()
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
