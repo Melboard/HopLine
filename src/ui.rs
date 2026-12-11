@@ -337,9 +337,7 @@ impl App {
     /// Once a Claude node is chosen, Claude mode is the only way to connect
     /// unless the settings ask for the ordinary one as well.
     fn ordinary(&self) -> bool {
-        !cfg!(target_os = "macos")
-            || self.settings.show_ordinary
-            || self.settings.claude_node().is_none()
+        !guard::SUPPORTED || self.settings.show_ordinary || self.settings.claude_node().is_none()
     }
 
     fn claude_card(&mut self, ui: &mut Ui) {
@@ -492,10 +490,11 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(heading("关闭 Claude 模式", 22.0));
-                ui.label(quiet(if running {
-                    "Claude 还开着，现在不能关。请切到 Claude 按 Command+Q 退出，退出后这里会自动变成可以关闭。"
-                } else {
-                    "Claude 已退出。关闭会断开 VPN 并解锁，需要输入 Mac 密码。"
+                ui.label(quiet(match (running, cfg!(windows)) {
+                    (true, false) => "Claude 还开着，现在不能关。请切到 Claude 按 Command+Q 退出，退出后这里会自动变成可以关闭。",
+                    (true, true) => "Claude 还开着，现在不能关。请退出 Claude（在托盘图标上右键选择退出），命令行里的 claude 也要退出。退出后这里会自动变成可以关闭。",
+                    (false, false) => "Claude 已退出。关闭会断开 VPN 并解锁，需要输入 Mac 密码。",
+                    (false, true) => "Claude 已退出。关闭会断开 VPN 并解锁，需要通过 Windows 的管理员验证。",
                 }));
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -550,7 +549,7 @@ impl App {
     fn connection(&mut self, ui: &mut Ui) {
         ui.label(heading("连接", 21.0));
         ui.add_space(13.0);
-        if cfg!(target_os = "macos") {
+        if guard::SUPPORTED {
             self.claude_card(ui);
         }
         // A running ordinary session keeps its controls so it can be stopped.
@@ -826,7 +825,7 @@ impl App {
                 "打开时自动开启 Claude 模式"
             };
             settings_toggle(ui, on_open, &mut next.connect_on_open);
-            if cfg!(target_os = "macos") {
+            if guard::SUPPORTED {
                 ui.add_space(9.0);
                 settings_toggle(
                     ui,

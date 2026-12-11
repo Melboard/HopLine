@@ -250,7 +250,7 @@ impl Drop for Backend {
 struct Session {
     stream: TcpStream,
     launch: Launch,
-    approval: Option<Child>,
+    approval: Approval,
     folder: tempfile::TempDir,
     cache: PathBuf,
     stopped: bool,
@@ -317,7 +317,7 @@ impl Session {
             OsStr::new(&token),
             folder.path().as_os_str(),
         ];
-        let mut approval = spawn_worker(&args, capture)?;
+        let mut approval = spawn_worker(&args, capture, guard.is_some())?;
         let deadline = Instant::now()
             + if capture == Capture::Tun {
                 APPROVAL_TIMEOUT
@@ -340,9 +340,7 @@ impl Session {
                         ) => {}
                     Err(error) => return Err(error).context("无法接收代理进程连接"),
                 }
-                if let Some(child) = &mut approval
-                    && child.try_wait()?.is_some()
-                {
+                if approval.exited()? {
                     bail!(if capture == Capture::Tun {
                         "TUN 未获得管理员授权"
                     } else {
@@ -356,10 +354,7 @@ impl Session {
         let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
-                if let Some(mut child) = approval {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                approval.kill();
                 return Err(error);
             }
         };
@@ -437,13 +432,11 @@ impl Session {
             }
         })();
         let _ = self.stream.shutdown(Shutdown::Both);
-        if let Some(child) = &mut self.approval {
-            for _ in 0..10 {
-                if child.try_wait().unwrap_or_default().is_some() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
+        for _ in 0..10 {
+            if self.approval.exited().unwrap_or_default() {
+                break;
             }
+            thread::sleep(Duration::from_millis(20));
         }
         if let Err(error) = persist_rules(self.folder.path(), &self.cache) {
             eprintln!("rule cache: {error}");
@@ -608,6 +601,9 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
     let mut tun_ready = launch.capture != Capture::Tun;
     let mixed = SocketAddr::from(([127, 0, 0, 1], launch.port));
     loop {
+        if launch.guard.is_some() {
+            follow_tunnel();
+        }
         ensure!(!core.exited()?, "Mihomo 启动失败，请检查节点格式");
         if let Ok(status) = tun_rx.try_recv() {
             ensure!(status, "Mihomo 无法创建 TUN 网卡");
@@ -640,6 +636,9 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
         ready?;
     }
     let result = loop {
+        if guarded {
+            follow_tunnel();
+        }
         match next_order(stream) {
             // A locked VPN outlives the app, so killing the app changes nothing.
             Ok(Some(STOP)) | Err(_) if guarded && guard::held() && !core.exited()? => {
@@ -675,6 +674,17 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
     result
 }
 
+/// Keeps the lock open to the tunnel, whose interface Windows renames on every
+/// start or reload of Mihomo.
+fn follow_tunnel() {
+    #[cfg(windows)]
+    if guard::held()
+        && let Err(error) = guard::follow_tunnel()
+    {
+        eprintln!("tunnel rule: {error:#}");
+    }
+}
+
 /// Waits one tick for an order. A vanished app counts as a plain stop, which
 /// leaves any firewall lock in place.
 fn next_order(stream: &mut TcpStream) -> Result<Option<u8>> {
@@ -694,28 +704,84 @@ fn next_order(stream: &mut TcpStream) -> Result<Option<u8>> {
     }
 }
 
-/// Lifts the lock once macOS has asked for an administrator password.
+/// Lifts the lock once the system has asked for an administrator.
 fn release_guard(cancelled: &AtomicBool) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let Some(mut child) = elevated(&exe, &[OsStr::new("--release-guard")])? else {
-        bail!("防火墙锁只支持 macOS");
+    // On Windows only the installed copy, which users cannot change, runs
+    // elevated while locked.
+    #[cfg(windows)]
+    let exe = guard::program().ok().filter(|program| program.is_file());
+    #[cfg(not(windows))]
+    let exe = None;
+    let exe = match exe {
+        Some(exe) => exe,
+        None => std::env::current_exe()?,
     };
-    while child.try_wait()?.is_none() {
+    let mut approval = elevated(&exe, &[OsStr::new("--release-guard")])
+        .map_err(|error| anyhow::anyhow!("{error:#}，所以没有解锁"))?;
+    while !approval.exited()? {
         if cancelled.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            approval.kill();
             bail!("解锁已取消");
         }
         thread::sleep(Duration::from_millis(40));
     }
     if guard::locked() {
         bail!(if guard::claude_running() {
-            "Claude 还开着，所以没有解锁。请先按 Command+Q 退出 Claude"
+            if cfg!(windows) {
+                "Claude 还开着，所以没有解锁。请先退出 Claude，包括托盘里的 Claude 和命令行里的 claude"
+            } else {
+                "Claude 还开着，所以没有解锁。请先按 Command+Q 退出 Claude"
+            }
+        } else if cfg!(windows) {
+            "没有解锁成功，锁还开着"
         } else {
             "没有输入正确的密码，所以没有解锁"
         });
     }
     Ok(())
+}
+
+/// The process behind an administrator prompt, or the worker itself.
+enum Approval {
+    Child(Child),
+    #[cfg(windows)]
+    Elevated(std::os::windows::io::OwnedHandle),
+}
+
+impl Approval {
+    fn exited(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Child(child) => Ok(child.try_wait()?.is_some()),
+            #[cfg(windows)]
+            Self::Elevated(process) => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::{
+                    Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+                };
+                Ok(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0)
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            Self::Elevated(process) => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::System::Threading::{
+                    TerminateProcess, WaitForSingleObject,
+                };
+                unsafe {
+                    TerminateProcess(process.as_raw_handle(), 1);
+                    WaitForSingleObject(process.as_raw_handle(), 1000);
+                }
+            }
+        }
+    }
 }
 
 struct Core<'a> {
@@ -812,8 +878,16 @@ fn hide_console(_command: &mut Command) {
     }
 }
 
-fn spawn_worker(args: &[&OsStr], capture: Capture) -> Result<Option<Child>> {
+fn spawn_worker(args: &[&OsStr], capture: Capture, guarded: bool) -> Result<Approval> {
     let exe = std::env::current_exe()?;
+    #[cfg(windows)]
+    if guarded {
+        let (program, args) = guard::launcher(args)?;
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        return elevated(&program, &args);
+    }
+    #[cfg(not(windows))]
+    let _ = guarded;
     if capture == Capture::Tun {
         return elevated(&exe, args);
     }
@@ -824,13 +898,21 @@ fn spawn_worker(args: &[&OsStr], capture: Capture) -> Result<Option<Child>> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut command);
-    Ok(Some(command.spawn()?))
+    Ok(Approval::Child(command.spawn()?))
 }
 
 #[cfg(target_os = "windows")]
-fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Approval> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::ERROR_CANCELLED,
+        UI::{
+            Shell::{
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+            },
+            WindowsAndMessaging::SW_HIDE,
+        },
+    };
     let wide = |value: &OsStr| value.encode_wide().chain([0]).collect::<Vec<_>>();
     // A Windows path cannot contain a literal quote. The session path ends in
     // a generated directory name, so quoting keeps its trailing argument intact.
@@ -844,18 +926,27 @@ fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
         parameters.push(b'"' as u16);
     }
     parameters.push(0);
-    let result = unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            wide(OsStr::new("runas")).as_ptr(),
-            wide(exe.as_os_str()).as_ptr(),
-            parameters.as_ptr(),
-            ptr::null(),
-            SW_HIDE,
-        )
-    };
-    ensure!(result as isize > 32, "TUN 未获得管理员授权");
-    Ok(None)
+    let verb = wide(OsStr::new("runas"));
+    let file = wide(exe.as_os_str());
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    // Keep the process handle so that its end can be awaited.
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            bail!("没有获得管理员授权");
+        }
+        return Err(error).context("无法以管理员身份运行");
+    }
+    ensure!(!info.hProcess.is_null(), "无法跟踪管理员进程");
+    Ok(Approval::Elevated(unsafe {
+        std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess)
+    }))
 }
 
 #[cfg(test)]
@@ -1098,7 +1189,7 @@ mod tests {
 }
 
 #[cfg(target_os = "macos")]
-fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Approval> {
     let mut shell = String::new();
     for word in std::iter::once(exe.as_os_str()).chain(args.iter().copied()) {
         let word = word.to_str().context("应用路径不是 UTF-8")?;
@@ -1108,7 +1199,7 @@ fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
         "do shell script \"{}\" with administrator privileges",
         shell.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    Ok(Some(
+    Ok(Approval::Child(
         Command::new("/usr/bin/osascript")
             .args(["-e", &script])
             .stdin(Stdio::null())
@@ -1119,7 +1210,7 @@ fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
 }
 
 #[cfg(target_os = "linux")]
-fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
+fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Approval> {
     let mut command = if unsafe { libc::geteuid() } == 0 {
         Command::new(exe)
     } else {
@@ -1127,7 +1218,7 @@ fn elevated(exe: &Path, args: &[&OsStr]) -> Result<Option<Child>> {
         command.arg(exe);
         command
     };
-    Ok(Some(
+    Ok(Approval::Child(
         command
             .args(args)
             .stdin(Stdio::null())

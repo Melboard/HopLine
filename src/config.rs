@@ -5,6 +5,9 @@ use std::net::SocketAddr;
 
 pub const GROUP: &str = "PROXY";
 pub const NODE_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+/// The tunnel's interface name on Windows, which the firewall lock admits.
+#[cfg(windows)]
+pub const TUN_DEVICE: &str = "HopLine";
 const REALITY_HYBRID: &str = "HopLineRealityHybrid";
 const REALITY_LEGACY: &str = "HopLineRealityLegacy";
 const REALITY_KEM_OPTION: &str = "support-x25519mlkem768";
@@ -172,7 +175,7 @@ pub fn render(
             "lazy": true,
         }));
     }
-    json!({
+    let mut config = json!({
         "mixed-port": port,
         "allow-lan": false,
         "bind-address": "127.0.0.1",
@@ -201,7 +204,12 @@ pub fn render(
         "proxy-groups": groups,
         "rule-providers": rule_providers,
         "rules": rules,
-    })
+    });
+    #[cfg(windows)]
+    {
+        config["tun"]["device"] = json!(TUN_DEVICE);
+    }
+    config
 }
 
 #[cfg(test)]

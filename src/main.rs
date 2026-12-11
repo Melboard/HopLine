@@ -15,6 +15,8 @@ fn main() {
     let result = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--engine-worker") => engine::worker_main(args),
         Some("--release-guard") => guard::release_when_claude_quits(),
+        #[cfg(windows)]
+        Some("--install") => guard::install_and_run(args),
         _ => ui::run(),
     };
     if let Err(error) = result {
