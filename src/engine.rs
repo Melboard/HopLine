@@ -1183,6 +1183,52 @@ mod tests {
     }
 
     #[test]
+    fn switch_cores_in_both_directions_reuses_node_and_ports() {
+        let Some((assets, _)) = runtime() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = launch();
+        let node =
+            crate::links::parse("vless://c5515518-ced0-4489-a2e3-6e5ffd6dc372@127.0.0.1:443")
+                .unwrap();
+        let original = node.outbound.clone();
+        for kernel in [Kernel::Mihomo, Kernel::Xray, Kernel::Mihomo] {
+            client.kernel = kernel;
+            let cfg = match kernel {
+                Kernel::Mihomo => config::render(
+                    &node,
+                    Mode::Global,
+                    client.capture,
+                    client.controller,
+                    client.port,
+                    &client.secret,
+                ),
+                Kernel::Xray => crate::xray::render(
+                    &node,
+                    Mode::Overseas,
+                    client.port,
+                    client.controller.port(),
+                    &assets.join("rules"),
+                )
+                .unwrap(),
+            };
+            let core =
+                start_test_core(&assets.join(kernel.executable()), dir.path(), &client, &cfg);
+            let mut stream = TcpStream::connect(("127.0.0.1", client.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(&[5, 1, 0]).unwrap();
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [5, 0]);
+            drop(stream);
+            drop(core);
+            assert_eq!(node.outbound, original);
+            assert!(TcpStream::connect_timeout(&client.controller, TICK).is_err());
+        }
+    }
+
+    #[test]
     fn sends_http_through_local_vless_and_reloads_in_place() {
         through_local_vless(Kernel::Mihomo);
     }

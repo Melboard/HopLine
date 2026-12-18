@@ -749,12 +749,13 @@ pub fn launcher(args: &[&OsStr]) -> Result<(PathBuf, Vec<OsString>)> {
 fn package() -> Result<Vec<(PathBuf, PathBuf)>> {
     let exe = std::env::current_exe()?;
     let here = exe.parent().context("找不到程序目录")?;
-    let core = here.join("mihomo.exe");
-    ensure!(core.is_file(), "安装包中缺少 Mihomo 内核");
-    let mut files = vec![
-        (exe.clone(), PathBuf::from("HopLine.exe")),
-        (core, PathBuf::from("mihomo.exe")),
-    ];
+    let mut files = vec![(exe.clone(), PathBuf::from("HopLine.exe"))];
+    for kernel in [crate::config::Kernel::Mihomo, crate::config::Kernel::Xray] {
+        let name = kernel.executable();
+        let source = here.join(name);
+        ensure!(source.is_file(), "安装包中缺少 {} 内核", kernel.label());
+        files.push((source, PathBuf::from(name)));
+    }
     for entry in fs::read_dir(here)? {
         let path = entry?.path();
         if path.extension().is_some_and(|extension| extension == "txt") {
@@ -764,7 +765,10 @@ fn package() -> Result<Vec<(PathBuf, PathBuf)>> {
     if let Ok(rules) = fs::read_dir(here.join("rules")) {
         for entry in rules {
             let path = entry?.path();
-            if path.extension().is_some_and(|extension| extension == "mrs") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "mrs" || extension == "list")
+            {
                 let name = Path::new("rules").join(path.file_name().unwrap());
                 files.push((path, name));
             }
