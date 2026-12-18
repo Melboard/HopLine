@@ -1,5 +1,5 @@
 use crate::{
-    config::{Capture, Mode},
+    config::{Capture, Kernel, Mode},
     links::Node,
 };
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ pub struct Settings {
     pub selected: Option<String>,
     pub mode: Mode,
     pub capture: Capture,
+    pub kernel: Kernel,
     pub connect_on_open: bool,
     /// The node Claude mode always connects to.
     #[serde(skip_serializing_if = "Option::is_none")]

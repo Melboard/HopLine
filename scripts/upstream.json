@@ -10,6 +10,24 @@
       "linux-arm64": ["linux-arm64", "gz", "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f"]
     }
   },
+  "xray": {
+    "version": "v26.11.9",
+    "assets": {
+      "windows-x64": ["windows-64", "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"],
+      "windows-arm64": ["windows-arm64-v8a", "9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83"],
+      "macos-x64": ["macos-64", "488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0"],
+      "macos-arm64": ["macos-arm64-v8a", "233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26"],
+      "linux-x64": ["linux-64", "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"],
+      "linux-arm64": ["linux-arm64-v8a", "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"]
+    },
+    "lists": {
+      "cn-domain": "703c706f925afa756a404136ce2cbea856763969d241280ce55345519dc9332f",
+      "cn-ip": "c8c0d7ac806521426e5cd9a8d328b354269768e015e4c3c54af6eddb6da408b0",
+      "gfw": "ffe9b89a343330d1fc1814a2c4fc34e83eb1a5bb012304c0726fdff1494e64ff",
+      "private": "db9b2da8d7e90f09e183dcde096f72adaacd8de21e0f09d364b413085ecb7b57",
+      "telegram": "b0a0a5a4280f2c713a26bf1763317be5aefeda02e4e78dab7c2efbda02663181"
+    }
+  },
   "rules": {
     "commit": "1f909239a05c9c90b69ec153dfdd20477b9aba44",
     "source_commit": "4178770badecb1b349fbcd62c737e0d7a2079729",

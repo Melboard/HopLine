@@ -53,10 +53,20 @@ def fetch(target):
         executable = runtime / "mihomo"
         executable.write_bytes(gzip.decompress(raw))
         executable.chmod(0o755)
+    xray = PINS["xray"]
+    asset, digest = xray["assets"][target]
+    release = xray["version"]
+    raw = download(f"https://github.com/XTLS/Xray-core/releases/download/{release}/Xray-{asset}.zip", digest)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        binary = runtime / ("xray.exe" if target.startswith("windows-") else "xray")
+        binary.write_bytes(archive.read(binary.name))
+        binary.chmod(0o755)
+        (runtime / "Xray-LICENSE.txt").write_bytes(archive.read("LICENSE"))
     rule_pin = PINS["rules"]["commit"]
     rule_source = PINS["rules"]["source_commit"]
     raw_rules = f"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{rule_pin}"
     for name, (location, digest) in PINS["rules"]["assets"].items():
+        (rules / f"{name}.list").write_bytes(download(f"{raw_rules}/geo/{location}.list", xray["lists"][name]))
         (rules / f"{name}.mrs").write_bytes(download(f"{raw_rules}/geo/{location}.mrs", digest))
     (runtime / "Mihomo-LICENSE.txt").write_bytes(
         download(f"https://raw.githubusercontent.com/MetaCubeX/mihomo/{version}/LICENSE")
@@ -65,11 +75,13 @@ def fetch(target):
         download(f"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{rule_source}/LICENSE")
     )
     (runtime / "SOURCES.txt").write_text(
-        "HopLine and the Mihomo executable communicate through a loopback API.\n"
+        "HopLine runs either Mihomo or Xray-core as a separate executable.\n"
         "The executable and geographic rule data are distributed as separate works.\n\n"
         "Mihomo (GPL-3.0)\n"
         f"https://github.com/MetaCubeX/mihomo/archive/refs/tags/{version}.tar.gz\n\n"
-        "MetaCubeX initial MRS files (GPL-3.0)\n"
+        "Xray-core (MPL-2.0)\n"
+        f"https://github.com/XTLS/Xray-core/archive/refs/tags/{release}.tar.gz\n\n"
+        "MetaCubeX initial MRS and list files (GPL-3.0)\n"
         f"https://github.com/MetaCubeX/meta-rules-dat/tree/{rule_pin}/geo\n"
         f"https://github.com/MetaCubeX/meta-rules-dat/tree/{rule_source}/.github/workflows\n"
         "https://github.com/gfwlist/gfwlist\n",
@@ -110,7 +122,8 @@ def package(target, binary, tag):
             "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
         }
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        subprocess.run(["codesign", "--force", "--sign", "-", str(res / "mihomo")], check=True)
+        for name in ("mihomo", "xray"):
+            subprocess.run(["codesign", "--force", "--sign", "-", str(res / name)], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
         (stage / "Applications").symlink_to("/Applications")

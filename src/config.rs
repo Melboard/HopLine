@@ -3,6 +3,63 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kernel {
+    #[default]
+    Mihomo,
+    Xray,
+}
+
+impl Kernel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mihomo => "Mihomo",
+            Self::Xray => "Xray-core",
+        }
+    }
+
+    pub fn executable(self) -> &'static str {
+        match self {
+            Self::Mihomo => {
+                if cfg!(windows) {
+                    "mihomo.exe"
+                } else {
+                    "mihomo"
+                }
+            }
+            Self::Xray => {
+                if cfg!(windows) {
+                    "xray.exe"
+                } else {
+                    "xray"
+                }
+            }
+        }
+    }
+
+    pub fn resolve(
+        self,
+        node: &Node,
+        capture: Capture,
+        guarded: bool,
+    ) -> (Self, Option<&'static str>) {
+        if self == Self::Mihomo {
+            return (self, None);
+        }
+        if guarded {
+            return (Self::Mihomo, Some("Claude 模式使用 Mihomo 防火墙锁"));
+        }
+        if capture == Capture::Tun {
+            return (Self::Mihomo, Some("TUN 接管使用 Mihomo"));
+        }
+        if crate::xray::outbound(node).is_none() {
+            return (Self::Mihomo, Some("当前节点或扩展参数需要 Mihomo"));
+        }
+        (self, None)
+    }
+}
+
 pub const GROUP: &str = "PROXY";
 pub const NODE_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 /// The tunnel's interface name on Windows, which the firewall lock admits.

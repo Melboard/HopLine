@@ -1,4 +1,14 @@
-# HopLine API
+# HopLine
+
+## 切换内核 · v0.3.0
+
+在「设置 → 首选内核」选择 **Mihomo** 或 **Xray-core**。升级后默认使用 Mihomo。切换不改写节点，无需重新导入。已连接时，切换实际内核会短暂断开并重新连接。连接页显示运行中的内核，切换失败时可选回原内核。
+
+- 系统代理下，Xray-core 支持常用 VLESS（含 TLS、REALITY、WS、HTTPUpgrade、gRPC、XHTTP）、VMess、Trojan、Hysteria 2、部分 Shadowsocks AEAD、HTTP 和 SOCKS5 节点。分流支持全局、代理海外、代理大陆和代理 GFW。两套内核的初始规则来自同一份固定版本的数据。Xray 使用随包列表，Mihomo 沿用原有规则缓存与更新逻辑，两者的 DNS 和规则匹配结果可能有差异。
+- TUN、Claude 模式、其他协议或未适配的选项（如跳端口、插件、跳过证书验证）使用 Mihomo，保留首选项。切回兼容的系统代理节点后自动使用 Xray-core。Claude 模式锁定期间禁止切换，需先正常解锁。
+- 两个内核随包提供，客户端一次仅使用一个。Xray 切换节点或分流时会重启内核。Xray 的节点测试经独立的本机 HTTP 入口强制走代理，检查 www.gstatic.com 的 204 响应。
+
+## HopLine API
 
 | 接口 | 规范 |
 | --- | --- |

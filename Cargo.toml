@@ -1,9 +1,9 @@
 [package]
 name = "hopline"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-2.0-only"
-description = "A small desktop client for single-node Mihomo proxy connections"
+description = "A small desktop client for single-node Mihomo and Xray-core connections"
 repository = "https://github.com/Melboard/HopLine"
 
 [dependencies]

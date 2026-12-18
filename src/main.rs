@@ -9,6 +9,7 @@ mod store;
 mod sysproxy;
 mod tray;
 mod ui;
+mod xray;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);

@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Capture, Mode},
+    config::{self, Capture, Kernel, Mode},
     guard,
     links::{CORE_NODE, Node},
     store, sysproxy,
@@ -35,6 +35,10 @@ const LOCK: u8 = b'l';
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
+    #[serde(default)]
+    kernel: Kernel,
+    #[serde(default)]
+    handoff: bool,
     capture: Capture,
     controller: SocketAddr,
     port: u16,
@@ -54,6 +58,7 @@ enum Reply {
 }
 
 pub struct Profile {
+    pub kernel: Kernel,
     pub node: Node,
     pub mode: Mode,
     pub capture: Capture,
@@ -83,7 +88,11 @@ pub enum Action {
 }
 
 pub enum Event {
-    Online { port: u16, guarded: bool },
+    Online {
+        port: u16,
+        guarded: bool,
+        kernel: Kernel,
+    },
     Offline,
     Error(String),
     Latency(Result<u64, String>),
@@ -125,14 +134,28 @@ impl Backend {
                         {
                             let mut stopped = session.take().expect("checked session");
                             let _ = stopped.stop();
-                            notify(Event::Error("Mihomo 已退出，代理已停止".into()));
+                            notify(Event::Error(format!(
+                                "{} 已退出，代理已停止",
+                                stopped.launch.kernel.label()
+                            )));
                         }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match action {
-                    Action::Connect(profile) => {
+                    Action::Connect(mut profile) => {
+                        profile.kernel = profile
+                            .kernel
+                            .resolve(&profile.node, profile.capture, profile.guarded)
+                            .0;
+                        if guard::locked() && !profile.guarded {
+                            notify(Event::Error("请先关闭 Claude 模式并解锁".into()));
+                            if let Some(running) = &session {
+                                notify(running.online());
+                            }
+                            continue;
+                        }
                         let guard = match profile.guard() {
                             Ok(guard) => guard,
                             Err(error) => {
@@ -144,6 +167,8 @@ impl Backend {
                             }
                         };
                         if let Some(running) = &mut session
+                            && running.launch.kernel == Kernel::Mihomo
+                            && profile.kernel == Kernel::Mihomo
                             && running.launch.capture == profile.capture
                             && (guard.is_some() || running.launch.guard.is_none())
                             && !running.disconnected()
@@ -176,7 +201,7 @@ impl Backend {
                             if previous.is_none() {
                                 sysproxy::recover(&journal)?;
                             }
-                            Session::start(&dir, &profile, guard, &worker_cancelled)
+                            Session::start(&dir, &profile, guard, &worker_cancelled, &mut previous)
                         })();
                         match started {
                             Ok(running) => {
@@ -262,6 +287,7 @@ impl Session {
         profile: &Profile,
         guard: Option<IpAddr>,
         cancelled: &AtomicBool,
+        previous: &mut Option<Session>,
     ) -> Result<Self> {
         let capture = profile.capture;
         let folder = tempfile::Builder::new()
@@ -269,29 +295,32 @@ impl Session {
             .tempdir_in(dir)?;
         let assets = assets_dir()?;
         let cache = dir.join("rule-cache");
-        let session_rules = folder.path().join("rules");
-        fs::create_dir_all(&session_rules)?;
-        for (name, _) in config::RULES {
-            let filename = format!("{name}.mrs");
-            let cached = cache.join(&filename);
-            let seed = assets.join("rules").join(&filename);
-            let source = if cached.is_file() { cached } else { seed };
-            if source.is_file() {
-                let target = session_rules.join(&filename);
-                fs::copy(&source, &target)?;
-                preserve_time(
-                    &fs::File::open(source)?,
-                    &fs::File::options().write(true).open(target)?,
-                )?;
+        if profile.kernel == Kernel::Mihomo {
+            let session_rules = folder.path().join("rules");
+            fs::create_dir_all(&session_rules)?;
+            for (name, _) in config::RULES {
+                let filename = format!("{name}.mrs");
+                let cached = cache.join(&filename);
+                let seed = assets.join("rules").join(&filename);
+                let source = if cached.is_file() { cached } else { seed };
+                if source.is_file() {
+                    let target = session_rules.join(&filename);
+                    fs::copy(&source, &target)?;
+                    preserve_time(
+                        &fs::File::open(source)?,
+                        &fs::File::options().write(true).open(target)?,
+                    )?;
+                }
             }
         }
-
         let listener = TcpListener::bind(LOOPBACK)?;
         listener.set_nonblocking(true)?;
         let token = Uuid::new_v4().simple().to_string();
         let controller = TcpListener::bind(LOOPBACK)?;
         let mixed = TcpListener::bind(LOOPBACK)?;
         let launch = Launch {
+            kernel: profile.kernel,
+            handoff: guard.is_some() && previous.is_some(),
             capture,
             controller: controller.local_addr()?,
             port: mixed.local_addr()?.port(),
@@ -299,15 +328,24 @@ impl Session {
             journal: dir.join("system-proxy.json"),
             guard,
         };
-        let rendered = config::render(
-            &profile.node,
-            profile.mode,
-            capture,
-            launch.controller,
-            launch.port,
-            &launch.secret,
-        );
-        store::write(&folder.path().join("config.yaml"), &rendered)?;
+        let rendered = match profile.kernel {
+            Kernel::Xray => crate::xray::render(
+                &profile.node,
+                profile.mode,
+                launch.port,
+                launch.controller.port(),
+                &assets.join("rules"),
+            )?,
+            Kernel::Mihomo => config::render(
+                &profile.node,
+                profile.mode,
+                capture,
+                launch.controller,
+                launch.port,
+                &launch.secret,
+            ),
+        };
+        store::write(&folder.path().join(launch.config_name()), &rendered)?;
         store::write(&folder.path().join("launch.json"), &launch)?;
         drop((controller, mixed));
         let address = listener.local_addr()?.to_string();
@@ -369,6 +407,19 @@ impl Session {
         session
             .stream
             .set_read_timeout(Some(START_TIMEOUT + Duration::from_secs(3)))?;
+        if session.launch.handoff {
+            match read_reply(&mut session.stream)? {
+                Reply::Locked => {
+                    // Only retire the ordinary proxy once the new worker holds the lock.
+                    if let Some(mut old) = previous.take() {
+                        old.stop()?;
+                    }
+                    session.stream.write_all(b"y")?;
+                }
+                Reply::Error(error) => bail!("{error}"),
+                _ => bail!("防火墙锁未确认"),
+            }
+        }
         match read_reply(&mut session.stream)? {
             Reply::Ready => {
                 session.stream.set_nonblocking(true)?;
@@ -382,6 +433,7 @@ impl Session {
     fn online(&self) -> Event {
         Event::Online {
             port: self.launch.port,
+            kernel: self.launch.kernel,
             guarded: self.launch.guard.is_some(),
         }
     }
@@ -445,6 +497,9 @@ impl Session {
     }
 
     fn delay(&self) -> Result<u64> {
+        if self.launch.kernel == Kernel::Xray {
+            return crate::xray::delay(self.launch.controller).context("Xray 节点测试失败");
+        }
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("timeout", "4500")
             .append_pair("url", config::NODE_TEST_URL)
@@ -557,33 +612,76 @@ pub fn worker_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
 }
 
+impl Launch {
+    fn config_name(&self) -> &'static str {
+        match self.kernel {
+            Kernel::Mihomo => "config.yaml",
+            Kernel::Xray => "config.json",
+        }
+    }
+
+    fn command(&self, assets: &Path, folder: &Path) -> Result<Command> {
+        ensure!(
+            self.kernel == Kernel::Mihomo
+                || (self.guard.is_none() && self.capture == Capture::System),
+            "TUN 和 Claude 模式需要 Mihomo"
+        );
+        let executable = assets.join(self.kernel.executable());
+        ensure!(
+            executable.is_file(),
+            "安装包中缺少 {} 内核",
+            self.kernel.label()
+        );
+        let mut command = Command::new(executable);
+        match self.kernel {
+            Kernel::Mihomo => command.args(["-d", ".", "-f", self.config_name()]),
+            Kernel::Xray => command.args(["run", "-c", self.config_name()]),
+        };
+        command
+            .current_dir(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (name, _) in std::env::vars_os() {
+            let key = name.to_string_lossy().to_ascii_uppercase();
+            if ["CLASH_", "MIHOMO_", "XRAY_", "XRAY."]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+            {
+                command.env_remove(name);
+            }
+        }
+        hide_console(&mut command);
+        Ok(command)
+    }
+    fn ready(&self) -> bool {
+        match self.kernel {
+            Kernel::Mihomo => request(self, "GET", "/version", "", TICK).is_ok(),
+            Kernel::Xray => TcpStream::connect_timeout(&self.controller, TICK).is_ok(),
+        }
+    }
+}
+
 fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
     let launch: Launch = store::read(&folder.join("launch.json"))?.context("启动参数缺失")?;
-    let executable = assets_dir()?.join(if cfg!(windows) {
-        "mihomo.exe"
-    } else {
-        "mihomo"
-    });
-    ensure!(executable.is_file(), "安装包中缺少 Mihomo 内核");
+    let mut command = launch.command(&assets_dir()?, folder)?;
+    let name = launch.kernel.label();
     if let Some(server) = launch.guard {
         guard::engage(server)?;
     }
-    let mut command = Command::new(executable);
-    command
-        .args(["-d", ".", "-f", "config.yaml"])
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (name, _) in std::env::vars_os() {
-        let key = name.to_string_lossy().to_ascii_uppercase();
-        if key.starts_with("CLASH_") || key.starts_with("MIHOMO_") {
-            command.env_remove(name);
-        }
+    if launch.handoff {
+        ensure!(launch.guard.is_some(), "缺少防火墙锁");
+        send_reply(stream, Reply::Locked)?;
+        stream.set_read_timeout(Some(START_TIMEOUT))?;
+        let mut ack = [0];
+        stream.read_exact(&mut ack)?;
+        ensure!(ack == *b"y", "旧内核尚未退出");
+        stream.set_read_timeout(Some(TICK))?;
     }
-    hide_console(&mut command);
     let mut core = Core {
-        child: command.spawn().context("无法运行 Mihomo 内核")?,
+        child: command
+            .spawn()
+            .with_context(|| format!("无法运行 {name} 内核"))?,
         launch: &launch,
     };
     let stdout = core.child.stdout.take().context("无法读取内核状态")?;
@@ -604,18 +702,15 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
         if launch.guard.is_some() {
             follow_tunnel();
         }
-        ensure!(!core.exited()?, "Mihomo 启动失败，请检查节点格式");
+        ensure!(!core.exited()?, "{name} 启动失败，请检查节点格式");
         if let Ok(status) = tun_rx.try_recv() {
             ensure!(status, "Mihomo 无法创建 TUN 网卡");
             tun_ready = true;
         }
-        if tun_ready
-            && request(&launch, "GET", "/version", "", TICK).is_ok()
-            && TcpStream::connect_timeout(&mixed, TICK).is_ok()
-        {
+        if tun_ready && launch.ready() && TcpStream::connect_timeout(&mixed, TICK).is_ok() {
             break;
         }
-        ensure!(Instant::now() < deadline, "等待 Mihomo 就绪超时");
+        ensure!(Instant::now() < deadline, "等待 {name} 就绪超时");
         match next_order(stream)? {
             None | Some(LOCK) => {}
             Some(_) => return Ok(()),
@@ -627,7 +722,7 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
         None
     };
     // These name the core's control secret, which could switch the tunnel off.
-    for name in ["launch.json", "config.yaml"] {
+    for name in ["launch.json", launch.config_name()] {
         let _ = fs::remove_file(folder.join(name));
     }
     let mut guarded = launch.guard.is_some();
@@ -646,7 +741,7 @@ fn run_worker(stream: &mut TcpStream, folder: &Path) -> Result<()> {
             }
             Ok(None) if guarded && !guard::held() => break Ok(()),
             Ok(None) if !core.exited()? => {}
-            Ok(None) => break Err(anyhow::anyhow!("Mihomo 已退出，代理已停止")),
+            Ok(None) => break Err(anyhow::anyhow!("{name} 已退出，代理已停止")),
             Ok(Some(LOCK)) => {
                 let locked = store::read(&folder.join("guard.json"))
                     .and_then(|server| server.context("防火墙锁参数缺失"))
@@ -969,6 +1064,8 @@ mod tests {
         let controller = TcpListener::bind(LOOPBACK).unwrap();
         let mixed = TcpListener::bind(LOOPBACK).unwrap();
         Launch {
+            kernel: Kernel::Mihomo,
+            handoff: false,
             capture: Capture::System,
             controller: controller.local_addr().unwrap(),
             port: mixed.local_addr().unwrap().port(),
@@ -1021,6 +1118,7 @@ mod tests {
     #[test]
     fn guarded_profiles_need_an_ip_server() {
         let profile = |link: &str, guarded| Profile {
+            kernel: Kernel::Mihomo,
             node: crate::links::parse(link).unwrap(),
             mode: Mode::Global,
             capture: Capture::Tun,
@@ -1086,7 +1184,18 @@ mod tests {
 
     #[test]
     fn sends_http_through_local_vless_and_reloads_in_place() {
-        let Some((_, engine)) = runtime() else { return };
+        through_local_vless(Kernel::Mihomo);
+    }
+
+    #[test]
+    fn xray_mixed_inbound_sends_http_through_same_vless_node() {
+        through_local_vless(Kernel::Xray);
+    }
+
+    fn through_local_vless(kernel: Kernel) {
+        let Some((assets, engine)) = runtime() else {
+            return;
+        };
         let server_dir = tempfile::tempdir().unwrap();
         let server = launch();
         let uuid = "c5515518-ced0-4489-a2e3-6e5ffd6dc372";
@@ -1098,7 +1207,8 @@ mod tests {
         });
         let mut remote = start_test_core(&engine, server_dir.path(), &server, &config);
         let client_dir = tempfile::tempdir().unwrap();
-        let client = launch();
+        let mut client = launch();
+        client.kernel = kernel;
         let node =
             crate::links::parse(&format!("vless://{uuid}@127.0.0.1:{}", server.port)).unwrap();
         let config = config::render(
@@ -1109,7 +1219,24 @@ mod tests {
             client.port,
             &client.secret,
         );
-        let mut local = start_test_core(&engine, client_dir.path(), &client, &config);
+        let mut local = if kernel == Kernel::Xray {
+            let rendered = crate::xray::render(
+                &node,
+                Mode::Global,
+                client.port,
+                client.controller.port(),
+                &assets.join("rules"),
+            )
+            .unwrap();
+            start_test_core(
+                &assets.join(kernel.executable()),
+                client_dir.path(),
+                &client,
+                &rendered,
+            )
+        } else {
+            start_test_core(&engine, client_dir.path(), &client, &config)
+        };
         let origin = TcpListener::bind(LOOPBACK).unwrap();
         let address = origin.local_addr().unwrap();
         let origin_thread = thread::spawn(move || {
@@ -1143,6 +1270,9 @@ mod tests {
         proxy.read_to_string(&mut response).unwrap();
         assert!(response.ends_with("verified"), "{response}");
         origin_thread.join().unwrap();
+        if kernel == Kernel::Xray {
+            return;
+        }
         let payload = json!({"payload":config.to_string()}).to_string();
         request(
             &client,
@@ -1162,19 +1292,19 @@ mod tests {
         launch: &'a Launch,
         config: &Value,
     ) -> Core<'a> {
-        store::write(&dir.join("config.yaml"), config).unwrap();
-        let child = Command::new(engine)
-            .args(["-d", ".", "-f", "config.yaml"])
-            .current_dir(dir)
+        store::write(&dir.join(launch.config_name()), config).unwrap();
+        let child = launch
+            .command(engine.parent().unwrap(), dir)
+            .unwrap()
             .spawn()
             .unwrap();
         let mut core = Core { child, launch };
         let end = Instant::now() + Duration::from_secs(10);
         loop {
-            let controller = request(launch, "GET", "/version", "", TICK);
+            let controller = launch.ready();
             let inbound =
                 TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], launch.port)), TICK);
-            if controller.is_ok() && inbound.is_ok() {
+            if controller && inbound.is_ok() {
                 break;
             }
             assert!(!core.exited().unwrap());

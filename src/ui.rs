@@ -1,5 +1,5 @@
 use crate::{
-    config::{Capture, Mode},
+    config::{Capture, Kernel, Mode},
     engine::{Action, Backend, Event, Profile},
     guard,
     instance::Instance,
@@ -148,7 +148,7 @@ enum State {
     Offline,
     Connecting,
     Disconnecting,
-    Online(u16),
+    Online(u16, Kernel),
 }
 
 impl State {
@@ -157,7 +157,7 @@ impl State {
     }
 
     fn online(self) -> bool {
-        matches!(self, Self::Online(_))
+        matches!(self, Self::Online(..))
     }
 
     fn title(self) -> &'static str {
@@ -165,7 +165,7 @@ impl State {
             Self::Offline => "未连接",
             Self::Connecting => "正在连接",
             Self::Disconnecting => "正在断开",
-            Self::Online(_) => "代理运行中",
+            Self::Online(..) => "代理运行中",
         }
     }
 }
@@ -267,8 +267,12 @@ impl App {
         self.locked = guard::locked();
         for event in self.backend.events.try_iter() {
             match event {
-                Event::Online { port, guarded } => {
-                    self.state = State::Online(port);
+                Event::Online {
+                    port,
+                    guarded,
+                    kernel,
+                } => {
+                    self.state = State::Online(port, kernel);
                     self.claude = guarded;
                 }
                 Event::Offline => {
@@ -568,14 +572,22 @@ impl App {
                 });
             });
             if self.state.online() {
-                if let State::Online(port) = self.state {
-                    ui.label(quiet(format!("127.0.0.1:{port}")));
+                if let State::Online(port, kernel) = self.state {
+                    ui.label(quiet(format!("{}  ·  127.0.0.1:{port}", kernel.label())));
                 }
                 self.latency_label(ui);
             } else if matches!(self.state, State::Connecting)
                 && self.settings.capture == Capture::Tun
             {
                 ui.label(quiet("正在等待管理员授权。"));
+            }
+            if let Some(reason) = self.settings.node().and_then(|node| {
+                self.settings
+                    .kernel
+                    .resolve(node, self.settings.capture, false)
+                    .1
+            }) {
+                ui.label(quiet(reason));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -819,6 +831,44 @@ impl App {
         ui.add_space(13.0);
         let mut next = self.settings.clone();
         card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(SEGMENT_HEIGHT + 2.0 * f32::from(SEGMENT_INSET));
+                ui.label(heading("首选内核", 14.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    segment_group(ui, |ui| {
+                        for choice in [Kernel::Xray, Kernel::Mihomo] {
+                            if segment(
+                                ui,
+                                choice.label(),
+                                next.kernel == choice,
+                                !self.frozen() && !self.testing,
+                            )
+                            .clicked()
+                            {
+                                next.kernel = choice;
+                            }
+                        }
+                    });
+                });
+            });
+            let hint = if self.locked || self.claude {
+                "Claude 模式使用 Mihomo，解锁后可切换内核。"
+            } else if next.kernel == Kernel::Xray && next.capture == Capture::Tun {
+                "TUN 使用 Mihomo。切回系统代理后优先使用 Xray-core。"
+            } else if let Some(reason) = next
+                .node()
+                .and_then(|node| next.kernel.resolve(node, next.capture, false).1)
+            {
+                reason
+            } else if self.state.online() {
+                "切换内核会短暂断开并自动重连，保留当前节点和分流设置。"
+            } else {
+                "沿用已有节点和分流设置。TUN、Claude 模式和不兼容节点使用 Mihomo。"
+            };
+            ui.label(quiet(hint));
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
             let on_open = if self.ordinary() {
                 "打开时连接上次节点"
             } else {
@@ -849,10 +899,17 @@ impl App {
                 });
             }
         });
-        if next.connect_on_open != self.settings.connect_on_open
+        let changed = next.kernel != self.settings.kernel;
+        if changed
+            || next.connect_on_open != self.settings.connect_on_open
             || next.show_ordinary != self.settings.show_ordinary
         {
-            self.commit(next, false);
+            let reconnect = changed
+                && next.node().is_some_and(|node| {
+                    next.kernel.resolve(node, next.capture, false).0
+                        != self.settings.kernel.resolve(node, next.capture, false).0
+                });
+            self.commit(next, reconnect);
         }
         ui.add_space(12.0);
         card(ui, |ui| {
@@ -865,11 +922,7 @@ impl App {
             });
         });
         ui.add_space(11.0);
-        ui.label(
-            RichText::new(format!("内核基于 Mihomo 版本 {}", kernel_version()))
-                .size(11.0)
-                .weak(),
-        );
+        ui.label(RichText::new(kernel_version()).size(11.0).weak());
     }
 
     fn import_dialog(&mut self, ctx: &egui::Context) {
@@ -988,6 +1041,7 @@ impl App {
     fn connect(&mut self) {
         let profile = if self.claude {
             self.settings.claude_node().map(|node| Profile {
+                kernel: self.settings.kernel,
                 node: node.clone(),
                 mode: Mode::Global,
                 capture: Capture::Tun,
@@ -995,6 +1049,7 @@ impl App {
             })
         } else {
             self.settings.node().map(|node| Profile {
+                kernel: self.settings.kernel,
                 node: node.clone(),
                 mode: self.settings.mode,
                 capture: self.settings.capture,
@@ -1226,10 +1281,13 @@ fn kernel_version() -> &'static str {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../scripts/upstream.json"))
                 .expect("valid bundled runtime manifest");
-        manifest["mihomo"]["version"]
-            .as_str()
-            .expect("pinned Mihomo version")
-            .to_owned()
+        format!(
+            "Mihomo {}    ·    Xray-core {}",
+            manifest["mihomo"]["version"]
+                .as_str()
+                .expect("Mihomo version"),
+            manifest["xray"]["version"].as_str().expect("Xray version")
+        )
     })
 }
 
